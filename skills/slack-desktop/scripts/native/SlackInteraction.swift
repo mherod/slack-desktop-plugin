@@ -172,6 +172,201 @@ func sampleDesktop(_ stage: String) throws {
   try require(
     initialForeground == slackPid || foreground != slackPid,
     "Slack became foreground; stopped without further input")
+  // A long command can outlast the window layout it started with.
+  if let target = coveredWindowTarget, Date().timeIntervalSince(lastCoveredWindowCheck) > 0.3 {
+    try revealCoveredWindow(target.window, target.pid, atStart: false)
+  }
+}
+
+// MARK: - Covered-window reveal
+// Slack stops reporting accessibility changes while other windows cover its
+// window completely: presses and focus are accepted, but focus, selection and
+// after-state reads stay stale, so background input looks ignored. Background
+// mode therefore reorders a fully covered Slack window to sit directly behind
+// the foreground window. Slack is never activated and the foreground window
+// keeps both its position on top and keyboard focus.
+let minimumVisibleSide: CGFloat = 8
+/// The one covered state the helper cannot fix: no order behind the foreground
+/// window shows Slack. Input may already have been sent when this is found
+/// between the steps of a command, so only the starting check says none was.
+func coveredByForegroundMessage(atStart: Bool) -> String {
+  "Slack's window is completely covered by the foreground window, so Slack has stopped reporting changes and background input cannot be verified. Leave any part of the Slack window visible, or use --interaction=foreground. "
+    + (atStart
+      ? "No input was sent"
+      : "No further input was sent; inspect Slack before another request, because earlier input in this command may have taken effect")
+}
+var coveredWindowTarget: (window: AXUIElement, pid: pid_t)?
+var lastCoveredWindowCheck = Date.distantPast
+var coveredWindowRevealActive = false
+
+/// The parts of `target` that `cover` leaves showing, as disjoint rectangles.
+func rectRemainder(_ target: CGRect, minus cover: CGRect) -> [CGRect] {
+  let hit = target.intersection(cover)
+  guard !hit.isNull, hit.width > 0, hit.height > 0 else { return [target] }
+  var parts: [CGRect] = []
+  if hit.minY > target.minY {
+    parts.append(
+      CGRect(x: target.minX, y: target.minY, width: target.width, height: hit.minY - target.minY))
+  }
+  if hit.maxY < target.maxY {
+    parts.append(
+      CGRect(x: target.minX, y: hit.maxY, width: target.width, height: target.maxY - hit.maxY))
+  }
+  if hit.minX > target.minX {
+    parts.append(
+      CGRect(x: target.minX, y: hit.minY, width: hit.minX - target.minX, height: hit.height))
+  }
+  if hit.maxX < target.maxX {
+    parts.append(CGRect(x: hit.maxX, y: hit.minY, width: target.maxX - hit.maxX, height: hit.height))
+  }
+  return parts
+}
+/// True when no usable-screen part of `target` at least 8 points on each side
+/// shows past the windows above it. `usable` excludes the menu bar and Dock.
+func windowFullyCovered(_ target: CGRect, usable: [CGRect], above: [CGRect]) -> Bool {
+  var visible = usable.map { target.intersection($0) }.filter {
+    !$0.isNull && $0.width > 0 && $0.height > 0
+  }
+  for cover in above {
+    visible = visible.flatMap { rectRemainder($0, minus: cover) }
+    if visible.isEmpty { return true }
+  }
+  return !visible.contains { $0.width >= minimumVisibleSide && $0.height >= minimumVisibleSide }
+}
+struct WindowStack {
+  let target: CGRect
+  let above: [(pid: pid_t, bounds: CGRect)]
+}
+/// Slack's window and the opaque ordinary windows in front of it, or nil when
+/// the window is not on the current screen (minimized, hidden or another Space).
+func windowStack(_ window: AXUIElement, _ pid: pid_t) -> WindowStack? {
+  guard let rect = try? geometry(window) else { return nil }
+  let rows =
+    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    as? [[String: Any]] ?? []
+  var above: [(pid: pid_t, bounds: CGRect)] = []
+  for row in rows {
+    guard (row[kCGWindowLayer as String] as? Int) == 0,
+      let owner = row[kCGWindowOwnerPID as String] as? Int32,
+      let raw = row[kCGWindowBounds as String] as? [String: Any],
+      let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary)
+    else { continue }
+    if owner == pid && bounds == rect { return WindowStack(target: rect, above: above) }
+    if (row[kCGWindowAlpha as String] as? Double ?? 1) >= 0.99 {
+      above.append((pid: owner, bounds: bounds))
+    }
+  }
+  return nil
+}
+/// Screen areas outside the menu bar and Dock, in window-list coordinates.
+func usableScreenAreas() -> [CGRect] {
+  guard let primary = NSScreen.screens.first else { return [] }
+  return NSScreen.screens.map {
+    let frame = $0.visibleFrame
+    return CGRect(
+      x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
+  }
+}
+/// Only a foreground window that itself covers Slack stops the command. Every
+/// other doubt (unreadable geometry, a reorder that cannot be confirmed) is
+/// recorded once in `recovery` and the command carries on as it did before.
+func revealCoveredWindow(_ window: AXUIElement, _ pid: pid_t, atStart: Bool) throws {
+  guard foregroundInteraction == nil, !coveredWindowRevealActive else { return }
+  coveredWindowRevealActive = true
+  defer {
+    coveredWindowRevealActive = false
+    lastCoveredWindowCheck = Date()
+  }
+  let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+  let usable = usableScreenAreas()
+  guard front != pid, !usable.isEmpty, let stack = windowStack(window, pid),
+    windowFullyCovered(stack.target, usable: usable, above: stack.above.map(\.bounds))
+  else { return }
+  func unresolved(_ reason: String) {
+    let note =
+      "Slack's window is fully covered and \(reason), so the window order was left as it is; Slack may report an earlier state until part of its window shows"
+    if !recoverySteps.contains(note) { recoverySteps.append(note) }
+  }
+  var frontWindow: AXUIElement?
+  if front > 0 {
+    let frontApp = AXUIElementCreateApplication(front)
+    AXUIElementSetMessagingTimeout(frontApp, 1)
+    for name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] where frontWindow == nil {
+      var raw: CFTypeRef?
+      if AXUIElementCopyAttributeValue(frontApp, name as CFString, &raw) == .success, let raw,
+        CFGetTypeID(raw) == AXUIElementGetTypeID()
+      {
+        frontWindow = (raw as! AXUIElement)
+      }
+    }
+  }
+  let frontBounds = frontWindow.flatMap { try? geometry($0) }
+  if let frontBounds {
+    try require(
+      !windowFullyCovered(stack.target, usable: usable, above: [frontBounds]),
+      coveredByForegroundMessage(atStart: atStart))
+  } else if stack.above.contains(where: { $0.pid == front && $0.bounds.intersects(stack.target) }) {
+    // Without a handle on the foreground window it could not be put back on top.
+    return unresolved("the foreground window could not be identified to keep it on top")
+  }
+  try sampleDesktop("before-window-reorder")
+  AXWalkMemo.invalidate()
+  guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
+    return unresolved("it did not accept a reorder")
+  }
+  if let frontWindow { _ = AXUIElementPerformAction(frontWindow, kAXRaiseAction as CFString) }
+  let deadline = Date().addingTimeInterval(1.5)
+  var revealed = false
+  var raisedAgain = 0
+  repeat {
+    axPause(until: Date().addingTimeInterval(0.05))
+    guard let after = windowStack(window, pid) else { continue }
+    if let frontWindow, let frontBounds, frontBounds.intersects(after.target),
+      !after.above.contains(where: { $0.pid == front }), raisedAgain < 3
+    {
+      // The foreground window must end above Slack wherever the two overlap.
+      raisedAgain += 1
+      _ = AXUIElementPerformAction(frontWindow, kAXRaiseAction as CFString)
+      continue
+    }
+    revealed = !windowFullyCovered(after.target, usable: usable, above: after.above.map(\.bounds))
+  } while !revealed && Date() < deadline
+  guard revealed else {
+    return unresolved("it still shows no part after being moved behind the foreground window")
+  }
+  recoverySteps.append(
+    "Slack's window was fully covered, so it was moved directly behind the foreground window without activating it"
+  )
+  // Slack resumes reporting once part of its window shows.
+  settle(0.8)
+  AXWalkMemo.invalidate()
+  try sampleDesktop("after-window-reorder")
+}
+/// Pins Slack's on-screen window for the covered-window check. `inspectOnly`
+/// leaves the window order alone and reports the covered state instead, so
+/// `inspect` stays free of desktop changes.
+func beginCoveredWindowWatch(_ app: AXUIElement, _ pid: pid_t, inspectOnly: Bool) throws {
+  guard foregroundInteraction == nil,
+    NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+  else { return }
+  let windows = (attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).filter {
+    string($0, kAXSubroleAttribute) == (kAXStandardWindowSubrole as String)
+      && windowStack($0, pid) != nil
+  }
+  guard windows.count == 1 else { return }
+  if inspectOnly {
+    if let stack = windowStack(windows[0], pid),
+      windowFullyCovered(
+        stack.target, usable: usableScreenAreas(), above: stack.above.map(\.bounds))
+    {
+      recoverySteps.append(
+        "Slack's window is fully covered by other windows, so Slack has stopped reporting changes and this capture may show an earlier state. inspect leaves the window order alone; a read, search or navigation command moves Slack directly behind the foreground window"
+      )
+    }
+    return
+  }
+  coveredWindowTarget = (window: windows[0], pid: pid)
+  try revealCoveredWindow(windows[0], pid, atStart: true)
 }
 func backgroundKey(
   _ code: UInt16, _ character: String, _ root: AXUIElement, _ window: AXUIElement, _ id: Int,

@@ -5438,6 +5438,23 @@ do {
   check(editableFocus("AXTextArea", ["ql-editor", "ql-blank"]) && editableFocus("AXComboBox", []) && editableFocus("AXTextField", []) && editableFocus("AXGroup", ["ql-editor"]), "composers, query boxes and text fields count as editable focus")
   check(!editableFocus("AXButton", ["c-button-unstyled", "p-top_nav__search"]) && !editableFocus("AXRow", ["p-channel_sidebar__static_list__item"]) && !editableFocus("AXRadioButton", ["p-tab_rail__button"]), "the Search button, sidebar rows and tab buttons are activation targets, not editors")
   check(ActivationMethod.press.rawValue == "AXPress" && ActivationMethod.focusReturn.rawValue == "focus+Return", "activation receipts name the method used")
+  // Covered-window reveal: Slack stops reporting changes only when nothing of its window shows.
+  let screen = CGRect(x: 0, y: 30, width: 1600, height: 970)
+  let slackWindow = CGRect(x: 100, y: 60, width: 1200, height: 800)
+  let leftCover = CGRect(x: 0, y: 30, width: 900, height: 970)
+  let rightCover = CGRect(x: 700, y: 30, width: 900, height: 970)
+  check(windowFullyCovered(slackWindow, usable: [screen], above: [leftCover, rightCover]), "windows that together span Slack's window cover it even when none does alone")
+  check(!windowFullyCovered(slackWindow, usable: [screen], above: [leftCover]) && !windowFullyCovered(slackWindow, usable: [screen], above: [rightCover]) && !windowFullyCovered(slackWindow, usable: [screen], above: []), "a strip beside one covering window, or no window above, leaves Slack showing")
+  let small = CGRect(x: 200, y: 200, width: 100, height: 100)
+  check(windowFullyCovered(small, usable: [screen], above: [CGRect(x: 200, y: 200, width: 100, height: 95)]) && !windowFullyCovered(small, usable: [screen], above: [CGRect(x: 200, y: 200, width: 100, height: 92)]), "a sliver under eight points counts as covered and one of eight points does not")
+  check(windowFullyCovered(CGRect(x: 0, y: 0, width: 400, height: 30), usable: [screen], above: []) && windowFullyCovered(CGRect(x: 3000, y: 100, width: 400, height: 300), usable: [screen], above: []), "a part under the menu bar or Dock, or off every screen, does not count as showing")
+  check(!windowFullyCovered(CGRect(x: 1400, y: 100, width: 600, height: 400), usable: [screen, CGRect(x: 1600, y: 0, width: 1200, height: 1000)], above: [CGRect(x: 1000, y: 30, width: 600, height: 970)]), "a part showing on a second screen keeps the window uncovered")
+  check(rectRemainder(small, minus: CGRect(x: 500, y: 500, width: 50, height: 50)) == [small] && rectRemainder(small, minus: CGRect(x: 0, y: 0, width: 1000, height: 1000)).isEmpty, "a cover that misses leaves the rectangle whole and one that spans it leaves nothing")
+  let pieces = rectRemainder(small, minus: CGRect(x: 240, y: 240, width: 20, height: 20))
+  check(pieces.count == 4 && pieces.reduce(0) { $0 + $1.width * $1.height } == 100 * 100 - 20 * 20 && !pieces.contains { first in pieces.contains { $0 != first && $0.intersects(first) } }, "a cover inside the rectangle leaves four disjoint pieces around it")
+  check(coveredByForegroundMessage(atStart: true).contains("--interaction=foreground") && coveredByForegroundMessage(atStart: true).hasSuffix("No input was sent"), "a foreground window that covers Slack entirely stops with the two ways forward")
+  check(!coveredByForegroundMessage(atStart: false).contains("No input was sent") && coveredByForegroundMessage(atStart: false).contains("earlier input in this command may have taken effect"), "the same stop between input steps never claims that nothing was sent")
+  check(windowFullyCovered(slackWindow, usable: [], above: []), "with no readable screen area the geometry says covered, so the caller skips the check rather than trusting it")
   let ready = SendFallbackEvidence(sameEditor: true, sameSend: true, textReadsBack: true, newRows: 0, windowMatches: true, noModal: true)
   check(sendFallbackBlocker(ready) == nil, "an ignored Send now press may take one Return when nothing has changed")
   check(sendFallbackBlocker(SendFallbackEvidence(sameEditor: true, sameSend: true, textReadsBack: true, newRows: 1, windowMatches: true, noModal: true))?.contains("sent twice") == true, "any new row after the press withholds Return so a late send is never repeated")
@@ -5482,7 +5499,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6324 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6334 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

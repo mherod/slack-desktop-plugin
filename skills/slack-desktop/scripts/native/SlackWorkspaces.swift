@@ -730,8 +730,16 @@ func workspaceRailCommand(
   let selected = matches[0]
   let selectedIndex = rowsBefore.firstIndex(of: selected)!
   let element = rail.elements[selectedIndex]
+  func switched() -> Bool {
+    guard let candidate = try? Workspace(workspace.app, workspace.pid),
+      let view = try? workspaceView(candidate)
+    else { return false }
+    return view.name == selected.name && view.contextId != before.contextId
+  }
   try sampleDesktop("before-workspace-switch")
-  try finalWindowInput(
+  // Some builds accept AXPress on a rail button without switching, while the
+  // same button switches on a focused Return.
+  let method = try finalWindowInput(
     before.windowId, currentWindow: { try windowId(workspace.window, workspace.pid) },
     noModal: { try workspaceModalState(workspace, nil) },
     verifyControl: {
@@ -745,8 +753,19 @@ func workspaceRailCommand(
     input: {
       try require(Date() < deadline, "Workspace switch deadline reached; input withheld")
       beforePress()
-      try press(element)
+      do {
+        return try activate(
+          element, workspace, window: before.windowId, what: "Workspace rail button",
+          opened: switched)
+      } catch {
+        // A press that lands after the wait changes the workspace under the
+        // fallback's own checks; the switch itself is still verified below.
+        guard switched() else { throw error }
+        recoverySteps.append("Workspace rail button switched after AXPress while focus was being prepared")
+        return ActivationMethod.press
+      }
     })
+  result["activation"] = method.rawValue
   while Date() < deadline {
     settle()
     try sampleDesktop("wait-workspace-switch")
@@ -780,7 +799,8 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
     "observedAt": ISO8601DateFormatter().string(from: Date()),
   ]
   if let requested { result["requested"] = requested }
-  let deadline = Date().addingTimeInterval(12)
+  // Covers one ignored AXPress wait plus the focus-and-Return fallback.
+  let deadline = Date().addingTimeInterval(15)
   do {
     if operation == "switch-workspace" {
       try require(requested.map(validWorkspaceName) == true, "Workspace target is invalid")

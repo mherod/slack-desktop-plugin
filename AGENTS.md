@@ -24,6 +24,11 @@ Slack ships different accessibility structures to different clients and workspac
 
 Activation varies too: some builds act on AXPress, while others return success and do nothing, or omit AXPress on sidebar rows, yet open on a focused Return. For navigation, use `activate(...)` in `scripts/slack.swift` with an after-state predicate, not a bare `press`. **DON'T** add the focus-Return fallback to Save, Delete or other content-changing controls without a separate design. `Send now` has one: `sendMessage` in `scripts/native/SlackCompose.swift` calls `focusReturnActivation` on the exact button only after AXPress leaves the composer full for 2 seconds, re-checks `sendFallbackBlocker` (same editor and button, exact text, no new row since the press, same window, no modal) immediately before the key, and clears its own unsent text on terminal failure.
 
+Slack also stops reporting accessibility changes while other windows cover its window completely: `AXPress` and `AXFocused` return success, but focus, selection and after-state reads stay stale until part of the window shows. `revealCoveredWindow` in `scripts/native/SlackInteraction.swift` moves a fully covered window directly behind the foreground window, and `sampleDesktop` runs it again during long commands.
+
+- **DO** rule out a covered window before treating "press did nothing" or `Control did not take focus` as a new layout variant: compare the `CGWindowListCopyWindowInfo` order and bounds with Slack's window frame.
+- **DON'T** reorder windows from `inspect`, and **DON'T** leave Slack above the foreground window: the foreground window is raised back on top in the same step.
+
 A structure without an identifier stays without one: workspace rail entries have `domain: null` and no `workspace:DOMAIN` reference, are matched by exact unique name, and same-name entries stop as ambiguous.
 
 ### Accessibility read cost
