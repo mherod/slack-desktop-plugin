@@ -37,6 +37,7 @@ for (const [name, manifest] of Object.entries({ portable, codex })) {
 assert(portable.$schema === 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', 'Missing portable schema');
 assert(codex.skills === './skills/', 'Codex must load bundled skills');
 assert(JSON.stringify(portable.extensions?.['com.openai']?.interface) === JSON.stringify(codex.interface), 'OpenAI interface metadata differs');
+assert(plugin.icon === codex.interface.logo, 'Claude directory icon differs from the OpenAI logo');
 assert(catalog.name === marketplace.name, 'Marketplace names differ');
 assert(catalog.plugins?.length === 1, 'Expected one OpenAI marketplace entry');
 const entryOpenAI = catalog.plugins[0];
