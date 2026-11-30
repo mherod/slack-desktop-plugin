@@ -598,8 +598,14 @@ export function formatUIOutput(compact, format = 'text', receipt = undefined) {
     return JSON.stringify(receipt, null, 2);
   }
   requireUI(compact?.mode === 'ui' && compact.operation === 'inspect', 'UI output unavailable');
-  if (format === 'json') return JSON.stringify(compact, null, 2);
-  if (format === 'text') return renderUI(compact);
+  // A covered Slack window can make this capture stale, so that note is kept.
+  const notes = (Array.isArray(receipt?.recovery) ? receipt.recovery : []).filter(
+    (step) => typeof step === 'string' && step.startsWith("Slack's window ")
+  );
+  if (format === 'json')
+    return JSON.stringify(notes.length ? { ...compact, recovery: notes } : compact, null, 2);
+  if (format === 'text')
+    return `${renderUI(compact)}${notes.map((note) => `\nNote: ${note}`).join('')}`;
   throw new Error(`Unknown output format ${JSON.stringify(format)}`);
 }
 

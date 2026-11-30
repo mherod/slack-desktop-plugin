@@ -737,8 +737,8 @@ func workspaceRailCommand(
     return view.name == selected.name && view.contextId != before.contextId
   }
   try sampleDesktop("before-workspace-switch")
-  // Some builds accept AXPress on a rail button without switching, while the
-  // same button switches on a focused Return.
+  // AXPress switched whenever part of Slack's window showed. The shared
+  // fallback is kept because the same button also switches on a focused Return.
   let method = try finalWindowInput(
     before.windowId, currentWindow: { try windowId(workspace.window, workspace.pid) },
     noModal: { try workspaceModalState(workspace, nil) },

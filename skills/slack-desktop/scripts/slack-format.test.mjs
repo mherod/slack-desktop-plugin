@@ -4665,6 +4665,25 @@ describe('workspace command parsing and output', () => {
     ).toBe('Current workspace: Example Workspace (EEXAMPLE)\nNext: workspaces');
   });
 
+  test('reports a window reorder in text and JSON for any command', () => {
+    const compact = { operation: 'current-workspace', status: 'ok', workspace: current() };
+    const note =
+      "Slack's window was fully covered, so it was moved directly behind the foreground window without activating it";
+    const receipt = { recovery: ['Requested full Electron accessibility', note] };
+    expect(formatOutput(compact, 'text', receipt)).toBe(
+      `Current workspace: Example Workspace (EEXAMPLE)\nNext: workspaces\n\nNote: ${note}`
+    );
+    expect(JSON.parse(formatOutput(compact, 'json', receipt)).recovery).toEqual([note]);
+    const nested = { workspaceResolution: { recovery: [note] }, content: { recovery: [note] } };
+    expect(formatOutput(compact, 'text', nested)).toContain(`Note: ${note}`);
+    expect(formatOutput(compact, 'text', { recovery: ['Closed the Search picker'] })).toBe(
+      'Current workspace: Example Workspace (EEXAMPLE)\nNext: workspaces'
+    );
+    expect(JSON.parse(formatOutput(compact, 'json', { recovery: [] }))).not.toHaveProperty(
+      'recovery'
+    );
+  });
+
   test('preserves raw receipts and compact workspace fields without diagnostics', () => {
     const compact = listing();
     const raw = {

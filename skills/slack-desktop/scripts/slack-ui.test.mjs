@@ -147,6 +147,16 @@ describe('bounded UI diagnostic output', () => {
     expect(result.ui.nodes[2].arbitrary).toBeUndefined();
     expect(result.ui.nodes[3].unknownSettableAttributeNames).toEqual(['AXEnabled']);
     expect(JSON.parse(formatUIOutput(result, 'json'))).toEqual(result);
+    const covered = "Slack's window is fully covered by other windows";
+    const noted = { recovery: ['Requested full Electron accessibility', covered] };
+    expect(JSON.parse(formatUIOutput(result, 'json', noted))).toEqual({
+      ...result,
+      recovery: [covered],
+    });
+    expect(formatUIOutput(result, 'text', noted)).toBe(
+      `${formatUIOutput(result)}\nNote: ${covered}`
+    );
+    expect(formatUIOutput(result, 'text', { recovery: [] })).toBe(formatUIOutput(result));
     expect(result.ui.coverage.complete).toBe(false);
   });
 

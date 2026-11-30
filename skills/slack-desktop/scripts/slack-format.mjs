@@ -2383,6 +2383,29 @@ function renderText(compact) {
   return lines.join('\n\n');
 }
 
+// A window reorder changes the user's desktop, so its note reaches text and
+// JSON for every command instead of staying in the diagnostic receipt.
+const windowNotePrefix = "Slack's window ";
+function windowNotes(compact, receipt) {
+  const found = new Set();
+  let budget = 2000;
+  const visit = (value, depth) => {
+    if (!value || typeof value !== 'object' || depth > 5 || budget-- <= 0) return;
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, depth + 1);
+      return;
+    }
+    if (Array.isArray(value.recovery))
+      for (const step of value.recovery)
+        if (typeof step === 'string' && step.startsWith(windowNotePrefix)) found.add(step);
+    for (const [key, child] of Object.entries(value))
+      if (key !== 'recovery' && key !== 'content' && key !== 'nodes') visit(child, depth + 1);
+  };
+  visit(compact, 0);
+  visit(receipt, 0);
+  return [...found];
+}
+
 export function formatOutput(compact, format = 'text', receipt = undefined) {
   if (!formats.has(format)) throw usageError(`Unknown output format ${JSON.stringify(format)}`);
   if (format === 'full-json') {
@@ -2392,9 +2415,16 @@ export function formatOutput(compact, format = 'text', receipt = undefined) {
   if (!compact || typeof compact !== 'object' || Array.isArray(compact))
     throw new Error('Semantic Slack output is unavailable');
   const interaction = compact.interaction ?? receipt?.interaction;
-  const semantic = interaction?.mode === 'foreground' ? { ...compact, interaction } : compact;
+  let semantic = interaction?.mode === 'foreground' ? { ...compact, interaction } : compact;
+  const notes = windowNotes(compact, receipt);
+  if (notes.length) {
+    const kept = Array.isArray(compact.recovery) ? compact.recovery : [];
+    semantic = { ...semantic, recovery: [...new Set([...kept, ...notes])] };
+  }
   if (format === 'json') return JSON.stringify(compactJSON(semantic), null, 2);
   let text = renderText(semantic);
+  for (const note of notes)
+    if (!text.includes(note)) text += `\n\nNote: ${shortInline(note, 400)}`;
   const selectedWorkspace = scopedWorkspace(semantic);
   if (selectedWorkspace && workspaceScopedCommands.has(semantic.operation))
     text = `Workspace: ${shortInline(selectedWorkspace.name, 160) || '[name unavailable]'} (${selectedWorkspace.contextId})${semantic.workspaceSelection.switch.changed === true ? ' [switched]' : ''}\n\n${text}`;
