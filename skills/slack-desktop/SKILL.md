@@ -98,7 +98,7 @@ Load these on demand for detailed command contracts, invariants and troubleshoot
 
 - Capture current date/time, the user's target workspace, channel/person, search terms and requested history bounds. Resolve material ambiguity before selecting among duplicate destinations.
 - Inspect Slack's current window and existing search overlay with `inspect`. Preserve any draft: `send` refuses a composer that already holds text.
-- For `send`, `edit` or `delete`, confirm the exact destination or message reference and the exact text with the user unless they already gave both. These act as the user and are visible to everyone in the conversation; `delete` cannot be undone.
+- Confirm the destination and exact text for `send` or `edit`, or the exact message for `delete`, unless the user already specified them. These act as the user and are visible to everyone in the conversation; `delete` cannot be undone.
 - Choose background operation unless foreground use is authorized. Foreground activation is not a remedy for ambiguous destinations, changed source evidence or uncertain previously delivered input.
 - For a requested save, identify the exposed attachment reference and exact output file path with an existing parent. Slack's native download directory must already be configured; the helper checks it without changing preferences or accepting a dialog.
 - Identify the approved execution context and check it with read-only `permissions` before diagnosing macOS setup. Use existing authorization or the environment's normal tool approval mechanism for host execution; a denied host request is a blocker, not permission to retry through another path.
@@ -109,8 +109,8 @@ Load these on demand for detailed command contracts, invariants and troubleshoot
 1. Check read-only `permissions` in the approved execution context, then `inspect` the starting workspace/title and any visible search state. Keep receipts private outside version control.
 2. Discover targets with `workspaces`, `channels`, `dms` (optionally `--filter=TEXT` or `--search=TEXT --allow-clipboard`), `browse-channels`, `browse-people` or `members`. Follow offered `read-channel` or `read-dm` hints; never silently select an ambiguous destination or join a channel.
 3. Read or search with `read-channel`, `read-dm`, `read-thread` or `search` (with `--pages=N`, `--from`, `--since`, or `--before`/`--after` continuations). For attachments, follow `read-media REF`, `read-transcript REF`, or `save-media REF --output=PATH` (with `--original` when rendition fallback is unacceptable).
-4. For `send`, `edit` or `delete`, confirm destination/reference and exact text first, run once, and verify the returned message reference.
-5. Stop when the requested evidence is visible. Report the result, observed source links, date/query scope, coverage gaps and final UI destination.
+4. Confirm the details required for `send`, `edit` or `delete` in Preparation, run the command once, and verify the returned message reference.
+5. Stop when the requested evidence is visible. Report the result, observed source links, date/query scope, coverage gaps and final UI destination. Keep relative dates as displayed unless the local date makes conversion unambiguous.
 
 ## Troubleshooting
 
