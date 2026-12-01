@@ -512,6 +512,48 @@ export function applyAuthorFilter(compact, query) {
   };
 }
 
+export function selectUnreadConversations(compact) {
+  const key = compact?.operation;
+  requireState(
+    ['channels', 'dms'].includes(key) && Array.isArray(compact[key]) &&
+      compact.coverage?.source !== 'dms-search-autocomplete',
+    'Unread selection requires verified channel or DM conversations'
+  );
+  const rows = compact[key];
+  const unread = rows.filter((row) => row.unread === true);
+  return {
+    ...compact,
+    [key]: unread,
+    coverage: {
+      ...compact.coverage,
+      unreadSelection: { observedCount: rows.length, matchedCount: unread.length },
+    },
+  };
+}
+
+export function selectRichMessages(compact) {
+  const thread = compact.operation === 'read-thread' ? compact.thread : null;
+  const rows = thread ? thread.replies : compact.messages;
+  requireState(
+    ['read-channel', 'read-dm', 'read-thread', 'search'].includes(compact.operation) &&
+      Array.isArray(rows),
+    'Rich selection requires verified messages or thread replies'
+  );
+  const selected = rows.filter((row) =>
+    [row.attachments, row.previews, row.quotedMessages].some(
+      (items) => Array.isArray(items) && items.length > 0
+    )
+  );
+  return {
+    ...compact,
+    ...(thread ? { thread: { ...thread, replies: selected } } : { messages: selected }),
+    coverage: {
+      ...compact.coverage,
+      richSelection: { observedCount: rows.length, matchedCount: selected.length },
+    },
+  };
+}
+
 // Observe the list independently of the native page metadata. The DMs hub also
 // exposes an adjacent conversation and message previews; neither supplies names,
 // handles, links or row identity for this listing.
@@ -628,6 +670,13 @@ export function hubObservation(receipt) {
         isHeaderDestination(node)
     ),
     unreadControls = viewNodes.filter((node) => hasClass(node, 'p-unreads_toggle'));
+  const unread = unreadControls[0];
+  const unreadLabel = text(unread);
+  const unreadStateUnknown =
+    unread?.stateValue === '' &&
+    unread.subrole === 'AXToggleButton' &&
+    unread.selected === false &&
+    /^Filter by unread messages; [0-9,]+ unread$/.test(unreadLabel ?? '');
   requireState(
     fields.length === 1 &&
       fields[0].role === 'AXComboBox' &&
@@ -648,7 +697,7 @@ export function hubObservation(receipt) {
       unreadControls.length === 1 &&
       unreadControls[0].role === 'AXCheckBox' &&
       text(unreadControls[0])?.startsWith('Filter by unread messages; ') &&
-      ['0', '1'].includes(unreadControls[0].stateValue),
+      (['0', '1'].includes(unread.stateValue) || unreadStateUnknown),
     'DMs view filter state is missing, ambiguous or contains unsupported recipient chips'
   );
   const rows = tree.children(list);
@@ -753,7 +802,8 @@ export function hubObservation(receipt) {
       filterValue: fields[0].stateValue,
       filterText,
       ...(searchQuery !== undefined ? { searchQuery } : {}),
-      unreadOnly: unreadControls[0].stateValue === '1',
+      unreadOnly: unreadStateUnknown ? null : unread.stateValue === '1',
+      ...(unreadStateUnknown ? { unreadToggleLabel: unreadLabel } : {}),
       tabSelected: true,
     },
   };

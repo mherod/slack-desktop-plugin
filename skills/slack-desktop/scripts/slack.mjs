@@ -8,6 +8,8 @@ import {
   applyDMFilter,
   applySince,
   withMessageRange,
+  selectUnreadConversations,
+  selectRichMessages,
   mediaObservationOutput,
 } from './slack-output.mjs';
 import { loadMediaReferences, rememberMediaReferences, resolveMedia } from './slack-read-media.mjs';
@@ -42,6 +44,7 @@ const usage =
   'Usage: bun slack.mjs [--format=text|json|full-json] [--interaction=background|foreground] [--lock-timeout=SECONDS] [--workspace=REF] send #CHANNEL|NAME|@HANDLE|group:ID|thread:REF --text=TEXT | edit REF --text=TEXT | delete REF --confirm-delete | inspect [--ui] | workspaces | current-workspace | switch-workspace TARGET | channels | dms [--search=TEXT --allow-clipboard] [--filter=TEXT] | read-channel NAME | read-dm NAME_OR_@HANDLE_OR_group:ID_OR_group-name:NAME [--allow-clipboard] | read-thread REF_OR_PERMALINK | close-thread | close-members | members NAME [--pages=N] [--max-seconds=N] | browse-channels [--pages=N] | browse-people [--pages=N] | read-media REF | read-transcript REF | save-media REF --output=PATH [--original] | search QUERY | channel NAME | permissions [--request]';
 let format = 'text';
 let interaction = 'background';
+let strictBackground;
 let interactionReceipt;
 let searchTranslation;
 let workspaceOperation;
@@ -169,6 +172,8 @@ try {
     ui,
     lockTimeout,
     dmFilter,
+    unreadOnly,
+    richOnly,
     authorFilter,
     since,
     dmSearch,
@@ -188,6 +193,8 @@ try {
       ui,
       lockTimeout,
       dmFilter,
+      unreadOnly,
+      richOnly,
       authorFilter,
       since,
       dmSearch,
@@ -195,6 +202,7 @@ try {
       output,
       originalRequired,
       interaction,
+      strictBackground,
       workspaceTarget,
       text,
       confirmDelete,
@@ -247,7 +255,7 @@ try {
     throw Object.assign(new Error(usage), { exitCode: 2 });
   }
   if (args[0] === '--help') {
-    const help = `${usage}\n\nDefault: trimmed plain text. --format=json: full text on this page.\n--format=full-json: complete native receipt and diagnostics.\nFlags may appear before or after the command; use -- before a literal flag-like query.\nMessage reads return up to ten records per page. read-channel collects three pages (up to 30 messages) by default; DM and thread reads collect one. Add --pages=N (1–10) to set the page count, deduplicated and chronological.\nCollections continue older for channels/DMs, newer for threads, or follow an explicit --before/--after direction. Search --pages=N collects consecutive result pages in Slack result order, deduplicated by observed message links. They stop early on no progress or a guard failure.\nchannels accepts --pages=N for downward Home-sidebar captures. dms opens or reuses Slack’s DMs view and collects downward from its current list position, including conversations absent from Home’s sidebar. Both deduplicate conversation IDs; text stays capped at 30 entries and JSON retains all collected entries. dms preserves the unread toggle, labels active filters, omits message previews from listing records and supplies guarded read-dm hints for one-to-one/self conversations plus ID-bound group:ID hints for groups. --filter=TEXT matches literal text without case sensitivity against captured DM names and explicitly observed participant header labels after all requested pages are verified and deduplicated. It preserves Slack’s current text filter, unread toggle and navigation behavior. Omitting --filter or using --filter= applies no local restriction. Filter text is limited to 200 Unicode characters without control characters. Participant labels may be incomplete; message previews are never searched. No conversation is opened.\nFollow --before=REF or --after=REF hints to continue in the current view.\nConversation/thread paging uses loaded messages first, then a scoped background accessibility scroll; unexposed history remains unknown.\nDM names must be exact; use @handle to disambiguate an initial read. Follow a known group:ID reference to read a group DM. The helper reuses the exact current group or sidebar control, then looks up an absent row by exact ID with a 12-second Search lookup deadline. Missing, mixed or ambiguous navigation options stop; the final exact ID and group type must verify before messages are returned. Lookup does not consume message pages. Continuations retain the verified display name or group:ID plus the conversation cursor.\nread-thread accepts a thread.ref from output or an observed permalink; locate the message first with search/read-channel/read-dm.\nread-media REF inspects exposed attachment metadata using two fresh captures; file IDs resolve in the current workspace, and MESSAGE/mN references require a remembered unchanged source binding. Reread the source when a reference is missing or stale. It accepts no pagination flags, opens no viewer and reads no file bytes or transcripts.\nread-transcript REF reads an existing audio/video transcript after verifying the media reference. It never generates a transcript, plays media or presses transcript timestamps. Keep the source exposed; unsupported or generation-only media stops with guidance. Add --pages=N (1–10) to collect downward transcript captures with matching timestamp/text groups deduplicated. Omitted or --pages=1 keeps the single capture. Collection stops at no progress, its page/time budget or changed evidence; later failures retain verified segments with exit 1. Completeness remains unknown. No continuation or clipboard flags are accepted.\nsave-media REF --output=PATH [--original] saves one requested attachment through its verified Download control. If its source is absent in two stable captures, a recent same-workspace remembered reference can reopen the exact source conversation/message once before fresh attachment verification. Hidden file IDs need a remembered file association; positional refs keep their original order binding. Missing, stale, conflicting or changed exposed evidence stops. Reopening requires an exact observed sidebar-ID route or supported channel/group ID-picker destination, with the actual conversation ID verified afterward. Individual DMs without an observed route stop. Older-message lookup requires a securely matched Slack-generated scope; unsupported DM filters and unknown scopes stop with a reread hint. This bounded recovery does not promise universal archive access and never opens an external URL or guesses a replacement. It cannot follow viewer or Download input. Source navigation may change the Slack view/unread state; failure output retains sourceMayHaveReopened separately from viewer/Download uncertainty. It prefers a source-bound Slack private-file download route when available, otherwise labels the observed Download fallback. Only a source exposing no Download controls may open a supported viewer. Static images keep their source-verified gallery viewer and scoped Download button. Documents/file cards, audio and video can use an exact source-owned View file details button; supported inline video can use More actions followed only by View details. File details requires an independently known source file ID, retained source, active same-file card and actual scoped Download URL. Any source file-page URL must remain equal, and source/pane players must independently stay idle without Play input. File details uses exact-URL completion; --original additionally needs matching canonical page and Download-route evidence before action. The URL-less image-viewer route remains an explicit fallback; rejected source controls never trigger either route. On success or safe pre-Download refusal, the helper closes only its own verified viewer or pane. Failures retain viewer-opening and closure uncertainty separately. --original requires the verified private-file route and stops before Download if unavailable or ambiguous. The output file must not exist and its parent must already exist. Slack must already have a configured download directory. The helper verifies a fresh completed native download, then copies at most 256 MiB with quarantine metadata and SHA-256 verification; Slack retains its normal copy. The file-download route selects Slack file contents; equality to the originally uploaded bytes remains unknown. No pagination or clipboard flags are accepted. A timeout or cancellation can leave a native download running; inspect the receipt before retrying.\npermissions checks access; permissions --request explicitly requests setup. Default background commands preserve desktop focus.\n`;
+    const help = `${usage}\n\nDefault: trimmed plain text. --format=json: full text on this page.\n--format=full-json: complete native receipt and diagnostics.\nFlags may appear before or after the command; use -- before a literal flag-like query.\nMessage reads return up to ten records per page. read-channel collects three pages (up to 30 messages) by default; DM and thread reads collect one. Add --pages=N (1–10) to set the page count, deduplicated and chronological.\nCollections continue older for channels/DMs, newer for threads, or follow an explicit --before/--after direction. Search --pages=N collects consecutive result pages in Slack result order, deduplicated by observed message links. They stop early on no progress or a guard failure.\nchannels accepts --pages=N for downward Home-sidebar captures. dms opens or reuses Slack’s DMs view and collects downward from its current list position, including conversations absent from Home’s sidebar. Both deduplicate conversation IDs; text stays capped at 30 entries and JSON retains all collected entries. dms preserves the unread toggle, labels active filters, omits message previews from listing records and supplies guarded read-dm hints for one-to-one/self conversations plus ID-bound group:ID hints for groups. --filter=TEXT matches literal text without case sensitivity against captured DM names and explicitly observed participant header labels after all requested pages are verified and deduplicated. It preserves Slack’s current text filter, unread toggle and navigation behavior. Omitting --filter or using --filter= applies no local restriction. Filter text is limited to 200 Unicode characters without control characters. Participant labels may be incomplete; message previews are never searched. No conversation is opened.\nFollow --before=REF or --after=REF hints to continue in the current view.\nConversation/thread paging uses loaded messages first, then a scoped background accessibility scroll; unexposed history remains unknown.\nDM names must be exact; use @handle to disambiguate an initial read. Follow a known group:ID reference to read a group DM. The helper reuses the exact current group or sidebar control, then looks up an absent row by exact ID with a 12-second Search lookup deadline. Missing, mixed or ambiguous navigation options stop; the final exact ID and group type must verify before messages are returned. Lookup does not consume message pages. Continuations retain the verified display name or group:ID plus the conversation cursor.\nread-thread accepts a thread.ref from output or an observed permalink; locate the message first with search/read-channel/read-dm.\nread-media REF inspects exposed attachment metadata using two fresh captures; file IDs resolve in the current workspace, and MESSAGE/mN references require a remembered unchanged source binding. Reread the source when a reference is missing or stale. It accepts no pagination flags, opens no viewer and reads no file bytes or transcripts.\nread-transcript REF reads an existing audio/video transcript after verifying the media reference. It never generates a transcript, plays media or presses transcript timestamps. Keep the source exposed; unsupported or generation-only media stops with guidance. Add --pages=N (1–10) to collect downward transcript captures with matching timestamp/text groups deduplicated. Omitted or --pages=1 keeps the single capture. Collection stops at no progress, its page/time budget or changed evidence; later failures retain verified segments with exit 1. Completeness remains unknown. No continuation or clipboard flags are accepted.\nsave-media REF --output=PATH [--original] saves one requested attachment through its verified Download control. If its source is absent in two stable captures, a recent same-workspace remembered reference can reopen the exact source conversation/message once before fresh attachment verification. Hidden file IDs need a remembered file association; positional refs keep their original order binding. Missing, stale, conflicting or changed exposed evidence stops. Reopening requires an exact observed sidebar-ID route or supported channel/group ID-picker destination, with the actual conversation ID verified afterward. Individual DMs without an observed route stop. Older-message lookup requires a securely matched Slack-generated scope; unsupported DM filters and unknown scopes stop with a reread hint. This bounded recovery does not promise universal archive access and never opens an external URL or guesses a replacement. It cannot follow viewer or Download input. Source navigation may change the Slack view/unread state; failure output retains sourceMayHaveReopened separately from viewer/Download uncertainty. It prefers a source-bound Slack private-file download route when available, otherwise labels the observed Download fallback. Only a source exposing no Download controls may open a supported viewer. Static images keep their source-verified gallery viewer and scoped Download button. Documents/file cards, audio and video can use an exact source-owned View file details button; supported inline video can use More actions followed only by View details. File details requires an independently known source file ID, retained source, active same-file card and actual scoped Download URL. Any source file-page URL must remain equal, and source/pane players must independently stay idle without Play input. File details uses exact-URL completion; --original additionally needs matching canonical page and Download-route evidence before action. The URL-less image-viewer route remains an explicit fallback; rejected source controls never trigger either route. On success or safe pre-Download refusal, the helper closes only its own verified viewer or pane. Failures retain viewer-opening and closure uncertainty separately. --original requires the verified private-file route and stops before Download if unavailable or ambiguous. The output file must not exist and its parent must already exist. Slack must already have a configured download directory. The helper verifies a fresh completed native download, then copies at most 256 MiB with quarantine metadata and SHA-256 verification; Slack retains its normal copy. The file-download route selects Slack file contents; equality to the originally uploaded bytes remains unknown. No pagination or clipboard flags are accepted. A timeout or cancellation can leave a native download running; inspect the receipt before retrying.\npermissions checks access; permissions --request explicitly requests setup. Add --unread to channels or dms to select captured conversations with unread markers. Add --rich-only to a message read or search to select captures with attachments, previews or quoted messages.\n`;
     const extra =
       '\nWith dms --search=TEXT --allow-clipboard, results are Slack DMs autocomplete suggestions, separate from the recent-conversation list. People may lack an existing DM; conversation IDs and complete group membership remain unknown. --pages=N collects bounded suggestion captures and deduplicates repeated option identities. --filter=TEXT applies locally afterward. The unread toggle is preserved; its effect on suggestions is not verified. --search= clears the native query and returns the normal DMs list without clipboard permission. Omitting --search preserves normal listing behavior. Search text is limited to 200 Unicode characters without controls; whitespace-only queries are rejected.\nFollow an offered read-dm @handle, or read-dm --allow-clipboard group-name:EXACT_NAME for a group-name lookup. Group lookup stops unless one exact group suggestion and its final conversation ID verify; continuations use the resulting group:ID. Ordinary read-dm NAME or @handle also accepts --allow-clipboard to try direct DMs search only after normal lookup exposes zero exact matches. Exact ambiguity, guard failures and cursor reads do not trigger fallback. Direct search requires one exact person in a fully exposed suggestion set, then verifies the real conversation ID before messages. Missing exposed identity or a canonical return route stops; search discovery consumes no message pages. --allow-clipboard explicitly permits guarded temporary clipboard use and is required on each command that uses it.\n' +
       '\nConcurrent helpers wait up to 30 seconds before build or Slack work. --lock-timeout=SECONDS (0–120) changes this bound; 0 fails immediately if occupied. Cancellation stops waiting. Lock diagnostics report owner PID liveness only; no stale lock is removed automatically. Full JSON includes coordination wait timing.\ninspect --ui reports bounded accessibility controls without navigation. Optional --filter=TEXT (case-insensitive, max 200 Unicode characters), --limit=N (1–500, default 80), --depth=N (0–40, default 20); empty filter includes all controls. --prepare explicitly permits accessibility-tree initialization. UI-only options require inspect --ui.\n';
@@ -258,7 +266,7 @@ try {
     const workspaceScopeHelp =
       '\n--workspace=REF selects an exact observed workspace before channels, dms, search, channel, read-channel, read-dm, read-thread, read-media, read-transcript or save-media. Use a workspace:DOMAIN hint, exact unique name or current observed context ID. Selection and the requested operation share one native process and activity lease; all pages and media/transcript checks stay pinned to the verified workspace/window. Missing or ambiguous selection stops before the requested action; later drift never triggers another switch. Scoped output includes selection evidence and workspace-bound read hints. Page budgets are unchanged; scope selection adds a bounded 15-second process allowance. A preserved pre-existing selector can block the read. The target workspace remains current; no restoration or replay occurs. inspect, permissions and workspace-management commands reject this option; read-media still rejects foreground mode.\n';
     const interactionHelp =
-      '\nInteraction defaults to background. --interaction=foreground explicitly permits one native activation of the pinned running Slack app for navigation, search, transcript reading or saving. It retains the same source/destination verification and targeted input, stops on an observed app switch, and leaves focus where it is (no restoration). Use it as a deliberate fallback only after inspecting an earlier failure; commands are never automatically replayed. It cannot resolve ambiguous targets or changed attachment evidence. inspect, read-media, permissions and help remain non-activating and reject foreground mode. Each command requires its own flag; emitted navigation hints retain the background default.\n';
+      '\nReads, listings and search start in the background. If the foreground window completely covers Slack before input, these commands can bring Slack forward once. Use --interaction=background to keep desktop focus or --interaction=foreground to start in Slack. A later focus change stops input. The command retains the same verified window, workspace and source. inspect, read-media, permissions and help never activate Slack.\n';
     const membersHelp =
       '\nmembers NAME collects the channel member list in the background. --max-seconds=N accepts one integer from 1 to 900 and sets its collection time limit: the default is 160 seconds without --pages, or 70 seconds with --pages. --pages=N still caps collection at 3N captures; whichever bound is reached first stops collection. Navigation, closure, workspace selection and lock waiting are outside the collection budget. Unknown or changed source evidence still stops the read.\n';
     const membersCloseHelp =
@@ -321,6 +329,7 @@ try {
       confirmDelete,
       ui,
       interaction,
+      strictBackground,
       workspaceTarget,
     });
     // members and the directory reads scroll lazily loaded lists by default.
@@ -458,7 +467,7 @@ try {
         workspaceScopeError = error.message;
       }
     }
-    if (interaction === 'foreground') {
+    if (interaction === 'foreground' || receipt.interaction?.mode === 'foreground') {
       interactionReceipt = foregroundEvidence(receipt);
       receipt.interaction = interactionReceipt;
     }
@@ -710,7 +719,7 @@ try {
       }
       const localSelection = args[0] === 'dms' && dmFilter !== undefined;
       const nativeSearch = args[0] === 'dms' && dmSearch !== undefined;
-      if (format === 'full-json' && !localSelection && !nativeSearch) {
+      if (format === 'full-json' && !localSelection && !nativeSearch && !unreadOnly && !richOnly) {
         // Diagnostics must remain available even when semantic extraction does not
         // recognize the current UI. Preserve the native receipt and exit status.
         console.log(renderScopedOutput(null, format, receipt));
@@ -752,6 +761,8 @@ try {
             if (code === 0 && receipt.pagination)
               compact = paginateOutput(compact, receipt.pagination);
           }
+          if (unreadOnly && Array.isArray(compact[args[0]]))
+            compact = selectUnreadConversations(compact);
           if (localSelection && Array.isArray(compact.dms)) {
             if (receipt.operation !== 'dms')
               throw new Error('Local DM matching receipt operation changed');
@@ -762,6 +773,8 @@ try {
             compact = applySince(compact, since);
           if (authorFilter !== undefined && Array.isArray(compact.messages))
             compact = applyAuthorFilter(compact, authorFilter);
+          if (richOnly && (Array.isArray(compact.messages) || Array.isArray(compact.thread?.replies)))
+            compact = selectRichMessages(compact);
           if (compact.status === 'partial') process.exitCode = 1;
           if (receipt.mediaReferences?.status === 'unavailable' && compact.coverage)
             compact.coverage.warnings = [
@@ -785,6 +798,12 @@ try {
             next: 'Inspect current Slack state with --format=full-json; no partial content returned. Do not replay navigation blindly.',
           };
           process.exitCode = 1;
+        }
+        if (unreadOnly || richOnly) {
+          receipt.localFilters = {
+            ...(unreadOnly ? { unread: compact.coverage?.unreadSelection ?? null } : {}),
+            ...(richOnly ? { rich: compact.coverage?.richSelection ?? null } : {}),
+          };
         }
         if (nativeSearch) {
           receipt.searchVerification = {
@@ -859,7 +878,7 @@ try {
           detail
         )
       : { status: 'stopped', error: detail }),
-    ...(interaction === 'foreground'
+    ...(interaction === 'foreground' || interactionReceipt
       ? { interaction: interactionReceipt ?? foregroundEvidence(null) }
       : {}),
     ...(error.lock ? { lock: error.lock } : {}),

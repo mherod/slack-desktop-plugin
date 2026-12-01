@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { formatOutput, parseCLI } from './slack-format.mjs';
 import { normalizeSearchQuery } from './slack-search-query.mjs';
+import { selectRichMessages, selectUnreadConversations } from './slack-output.mjs';
 
 const message = (index) => ({
   id: `message-${index}`,
@@ -244,7 +245,12 @@ describe('interaction mode parsing and output', () => {
           ['search', ...option, 'term'],
           ['search', 'term', ...option],
         ]) {
-          expect(parseCLI(argv)).toEqual({ args: ['search', 'term'], format: 'text', interaction });
+          expect(parseCLI(argv)).toEqual({
+            args: ['search', 'term'],
+            format: 'text',
+            interaction,
+            ...(interaction === 'background' ? { strictBackground: true } : {}),
+          });
         }
       }
     }
@@ -363,6 +369,44 @@ describe('interaction mode parsing and output', () => {
       activated: false,
     });
   });
+});
+
+test('unread and rich selections are scoped to commands with verified records', () => {
+  expect(parseCLI(['channels', '--unread', '--pages=3']).unreadOnly).toBe(true);
+  expect(parseCLI(['dms', '--unread', '--filter=Example']).unreadOnly).toBe(true);
+  expect(parseCLI(['search', 'release', '--rich-only']).richOnly).toBe(true);
+  expect(parseCLI(['read-thread', 'CDEMO:1700000000.000001', '--rich-only']).richOnly).toBe(true);
+  expect(() => parseCLI(['dms', '--search=Example', '--allow-clipboard', '--unread'])).toThrow(
+    'requires channels or a DMs listing'
+  );
+  expect(() => parseCLI(['channels', '--rich-only'])).toThrow('requires a message read or search');
+});
+
+test('unread selection keeps only observed markers and distinguishes an empty selection', () => {
+  const capture = {
+    operation: 'channels',
+    channels: [{ name: 'project-help', unread: true }, { name: 'general', unread: null }],
+  };
+  const filtered = selectUnreadConversations(capture);
+  expect(filtered.channels).toEqual([capture.channels[0]]);
+  expect(formatOutput(filtered)).toContain('Unread markers: 1 of 2 captured channels.');
+  expect(formatOutput(selectUnreadConversations({ ...capture, channels: capture.channels.slice(1) })))
+    .toContain('No captured channels showed an unread marker.');
+});
+
+test('rich selection preserves source rows, paging and thread root context', () => {
+  const captured = base();
+  captured.messages.push({ ...message(3), previews: [{ title: 'Example article' }] });
+  captured.messages.push({ ...message(4), quotedMessages: [{ text: 'An example quote' }] });
+  const filtered = selectRichMessages(captured);
+  expect(filtered.messages).toEqual(captured.messages.slice(2));
+  expect(filtered.pagination).toBe(captured.pagination);
+  expect(formatOutput(filtered)).toContain('Rich content: 2 of 4 captured messages');
+  const thread = threadResult();
+  const threadSelection = selectRichMessages(thread);
+  expect(threadSelection.thread.root).toBe(thread.thread.root);
+  expect(threadSelection.thread.replies).toEqual([]);
+  expect(formatOutput(threadSelection)).toContain('No captured replies exposed rich content');
 });
 
 describe('coordination and UI option parsing', () => {

@@ -3,6 +3,9 @@ import ApplicationServices
 import Darwin
 
 enum InteractionMode: String { case background, foreground }
+let coveredWindowRecoveryOperations = [
+  "channels", "dms", "channel", "search", "read-channel", "read-dm", "read-thread", "read-transcript",
+]
 func interactionArguments(_ input: [String]) throws -> (InteractionMode, [String]) {
   var arguments = input
   var mode = InteractionMode.background
@@ -17,19 +20,19 @@ func interactionArguments(_ input: [String]) throws -> (InteractionMode, [String
   }
   if mode == .foreground {
     try require(
-      [
-        "channels", "dms", "channel", "search", "read-channel", "read-dm", "read-thread",
-        "read-transcript", "save-media", "switch-workspace",
-      ].contains(arguments.first ?? ""),
+      (coveredWindowRecoveryOperations + ["save-media", "switch-workspace"]).contains(
+        arguments.first ?? ""),
       "Foreground interaction requires a navigation, reading, search or save command; inspect, read-media and permissions remain read-only"
     )
   }
   return (mode, arguments)
 }
 
-// Foreground is an explicit one-command capability. Failed commands are never
-// replayed, and relinquished foreground ownership can never be reacquired.
+// Foreground is a one-command capability. Failed commands are never replayed,
+// and relinquished foreground ownership can never be reacquired.
 final class ForegroundInteraction {
+  let reason: String?
+  init(reason: String? = nil) { self.reason = reason }
   private(set) var state = "not-started"
   private(set) var activationRequested = false
   private(set) var activationAccepted: Bool?
@@ -47,6 +50,7 @@ final class ForegroundInteraction {
     if let activationAccepted { result["activationAccepted"] = activationAccepted }
     if let foregroundBefore { result["foregroundBefore"] = foregroundBefore }
     if let pid { result["pid"] = pid }
+    if let reason { result["reason"] = reason }
     return result
   }
   func start(
@@ -186,9 +190,19 @@ func sampleDesktop(_ stage: String) throws {
 // the foreground window. Slack is never activated and the foreground window
 // keeps both its position on top and keyboard focus.
 let minimumVisibleSide: CGFloat = 8
-/// The one covered state the helper cannot fix: no order behind the foreground
-/// window shows Slack. Input may already have been sent when this is found
-/// between the steps of a command, so only the starting check says none was.
+/// No order behind the foreground window exposes Slack. Only the starting
+/// check can establish that no command input has been sent.
+struct ForegroundWindowCoversSlack: Error, CustomStringConvertible {
+  let atStart: Bool
+  var description: String { coveredByForegroundMessage(atStart: atStart) }
+}
+
+func recoverCoveredWindowAtLaunch(
+  _ error: ForegroundWindowCoversSlack, operation: String, strictBackground: Bool
+) -> Bool {
+  error.atStart && !strictBackground && coveredWindowRecoveryOperations.contains(operation)
+}
+
 func coveredByForegroundMessage(atStart: Bool) -> String {
   "Slack's window is completely covered by the foreground window, so Slack has stopped reporting changes and background input cannot be verified. Leave any part of the Slack window visible, or use --interaction=foreground. "
     + (atStart
@@ -302,9 +316,9 @@ func revealCoveredWindow(_ window: AXUIElement, _ pid: pid_t, atStart: Bool) thr
   }
   let frontBounds = frontWindow.flatMap { try? geometry($0) }
   if let frontBounds {
-    try require(
-      !windowFullyCovered(stack.target, usable: usable, above: [frontBounds]),
-      coveredByForegroundMessage(atStart: atStart))
+    if windowFullyCovered(stack.target, usable: usable, above: [frontBounds]) {
+      throw ForegroundWindowCoversSlack(atStart: atStart)
+    }
   } else if stack.above.contains(where: { $0.pid == front && $0.bounds.intersects(stack.target) }) {
     // Without a handle on the foreground window it could not be put back on top.
     return unresolved("the foreground window could not be identified to keep it on top")

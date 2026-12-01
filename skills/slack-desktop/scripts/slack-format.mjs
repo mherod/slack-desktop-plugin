@@ -12,6 +12,7 @@ import {
   validSendDestination,
 } from './slack-compose.mjs';
 import { MAX_SINCE_PAGES } from './slack-pagination.mjs';
+import { coveredWindowRecoveryCommands } from './slack-interaction.mjs';
 
 const formats = new Set(['text', 'json', 'full-json']);
 const passThroughFlags = new Set(['--help', '--request']);
@@ -150,6 +151,8 @@ export function parseCLI(argv) {
   let page, pages, lockTimeout, dmSearch, allowClipboard, output, workspaceTarget, authorFilter;
   let since, maxSeconds, text;
   let confirmDelete = false;
+  let unreadOnly = false,
+    richOnly = false;
   let interaction = 'background',
     interactionSeen = false;
   let originalRequired = false;
@@ -191,6 +194,16 @@ export function parseCLI(argv) {
       if (argument === '--original') {
         if (originalRequired) throw usageError('Specify --original only once');
         originalRequired = true;
+        continue;
+      }
+      if (argument === '--unread') {
+        if (unreadOnly) throw usageError('Specify --unread only once');
+        unreadOnly = true;
+        continue;
+      }
+      if (argument === '--rich-only') {
+        if (richOnly) throw usageError('Specify --rich-only only once');
+        richOnly = true;
         continue;
       }
       if (argument.startsWith('--output=')) {
@@ -485,6 +498,16 @@ export function parseCLI(argv) {
       !/^(?:group:|#|thread:)/.test(args[1]);
     if (allowClipboard && !clipboardOperation && !clipboardFallback)
       throw usageError('--allow-clipboard requires nonempty dms --search or a name/handle read-dm');
+    if (
+      unreadOnly &&
+      (args.length !== 1 || !['channels', 'dms'].includes(args[0]) || (dmSearch ?? '') !== '')
+    )
+      throw usageError('--unread requires channels or a DMs listing');
+    if (
+      richOnly &&
+      (args.length !== 2 || !['read-channel', 'read-dm', 'read-thread', 'search'].includes(args[0]))
+    )
+      throw usageError('--rich-only requires a message read or search');
     const dmFilterOnly =
       args.length === 1 && args[0] === 'dms' && uiSeen.size === 1 && uiSeen.has('filter');
     if (
@@ -503,6 +526,11 @@ export function parseCLI(argv) {
     args,
     format,
     interaction,
+    ...(unreadOnly ? { unreadOnly } : {}),
+    ...(richOnly ? { richOnly } : {}),
+    ...(interactionSeen && interaction === 'background' && coveredWindowRecoveryCommands.has(args[0])
+      ? { strictBackground: true }
+      : {}),
     ...(workspaceTarget !== undefined ? { workspaceTarget } : {}),
     ...(output !== undefined ? { output } : {}),
     ...(args[0] === 'save-media' ? { originalRequired } : {}),
@@ -1169,6 +1197,9 @@ function renderChannels(compact) {
     shown = channels.slice(0, 30);
   const batch = batchState(compact);
   const lines = [`Channels${workspaceSuffix(compact)}`];
+  const unread = compact.coverage?.unreadSelection;
+  if (unread)
+    lines.push(`Unread markers: ${unread.matchedCount} of ${unread.observedCount} captured channels.`);
   if (batch)
     lines.push(
       `${countLabel(channels.length, 'unique channel')} across ${countLabel(batch.completedPages, 'sidebar capture')}.`
@@ -1180,7 +1211,8 @@ function renderChannels(compact) {
       `${name.startsWith('#') ? name : `#${name}`}${channel?.unread === true ? ' (unread)' : ''}${command ? ` · ${command}` : ''}`
     );
   }
-  if (!shown.length) lines.push('No channels were exposed in the sidebar.');
+  if (!shown.length)
+    lines.push(unread ? 'No captured channels showed an unread marker.' : 'No channels were exposed in the sidebar.');
   else if (!batch && channels.length <= shown.length)
     lines.push(`${countLabel(channels.length, 'captured channel')}.`);
   if (channels.length > shown.length) {
@@ -1305,6 +1337,9 @@ function renderDMs(compact) {
   const batch = batchState(compact);
   const source = compact.coverage?.source === 'dms-view' ? 'DMs view' : 'sidebar';
   const lines = [`DMs${workspaceSuffix(compact)}`];
+  const unread = compact.coverage?.unreadSelection;
+  if (unread)
+    lines.push(`Unread markers: ${unread.matchedCount} of ${unread.observedCount} captured DM conversations.`);
   const search = compact.coverage?.search;
   if (search) {
     if (
@@ -1344,6 +1379,8 @@ function renderDMs(compact) {
       ...(compact.coverage?.filters?.unreadOnly === true ? ['unread only'] : []),
     ];
     if (filters.length) lines.push(`Filters: ${filters.join('; ')}.`);
+    if (compact.coverage?.filters?.unreadOnly === null)
+      lines.push('Slack did not expose the unread toggle state.');
   }
   if (batch)
     lines.push(
@@ -1374,7 +1411,9 @@ function renderDMs(compact) {
     lines.push(
       match?.query
         ? 'No captured DM conversations matched the local filter.'
-        : `No DM conversations were exposed in the ${source}.`
+        : unread
+          ? 'No captured DM conversations showed an unread marker.'
+          : `No DM conversations were exposed in the ${source}.`
     );
   else if (!batch && dms.length <= shown.length)
     lines.push(`${countLabel(dms.length, 'captured DM conversation')}.`);
@@ -1800,6 +1839,13 @@ function renderConversation(messages, compact) {
   return { block: lines.join('\n'), legend: legend || null, shortened, richTrimmed };
 }
 
+function richSelectionLine(compact) {
+  const selected = compact.coverage?.richSelection;
+  if (!selected) return null;
+  const unit = compact.operation === 'read-thread' ? 'reply' : 'message';
+  return `Rich content: ${selected.matchedCount} of ${countLabel(selected.observedCount, `captured ${unit}`, `captured ${unit === 'reply' ? 'replies' : 'messages'}`)} exposed an attachment, link preview or quoted message.`;
+}
+
 function renderMessageRows(compact, isSearch = false) {
   const messages = list(compact.messages);
   const paginated = !isSearch && compact.pagination?.supported === true;
@@ -1814,6 +1860,9 @@ function renderMessageRows(compact, isSearch = false) {
       ? messages.slice(0, batch ? batch.completedPages * 10 : 10)
       : messages.slice(-10);
   const blocks = [];
+  const richLine = richSelectionLine(compact);
+  const beforeRichFilter = compact.coverage?.richSelection?.observedCount ?? messages.length;
+  if (richLine) blocks.push(richLine);
   let shortened = 0,
     richTrimmed = false;
   const range = compact.coverage?.range;
@@ -1841,7 +1890,7 @@ function renderMessageRows(compact, isSearch = false) {
       !Number.isSafeInteger(sinceMatch.observedCount) ||
       !Number.isSafeInteger(sinceMatch.matchedCount) ||
       sinceMatch.matchedCount > sinceMatch.observedCount ||
-      (compact.coverage?.authorMatch === undefined && sinceMatch.matchedCount !== messages.length)
+      (compact.coverage?.authorMatch === undefined && sinceMatch.matchedCount !== beforeRichFilter)
     )
       throw new Error('Since boundary evidence is invalid');
     blocks.push(
@@ -1856,9 +1905,9 @@ function renderMessageRows(compact, isSearch = false) {
   if (authorMatch !== undefined) {
     if (
       typeof authorMatch.query !== 'string' ||
-      authorMatch.matchedCount !== messages.length ||
+      authorMatch.matchedCount !== beforeRichFilter ||
       !Number.isSafeInteger(authorMatch.observedCount) ||
-      authorMatch.observedCount < messages.length ||
+      authorMatch.observedCount < beforeRichFilter ||
       messages.some(
         (message) =>
           typeof message.author !== 'string' ||
@@ -1867,7 +1916,7 @@ function renderMessageRows(compact, isSearch = false) {
     )
       throw new Error('Author match evidence is invalid');
     blocks.push(
-      `Author filter: ${JSON.stringify(shorten(plain(authorMatch.query), 120).value)}; ${messages.length} of ${countLabel(authorMatch.observedCount, 'collected message')} matched. Other pages were not scanned.`
+      `Author filter: ${JSON.stringify(shorten(plain(authorMatch.query), 120).value)}; ${beforeRichFilter} of ${countLabel(authorMatch.observedCount, 'collected message')} matched. Other pages were not scanned.`
     );
   }
   if (isSearch && batch)
@@ -1877,7 +1926,9 @@ function renderMessageRows(compact, isSearch = false) {
   if (!shown.length) {
     if (!(paginated && compact.pagination.status === 'no-progress'))
       blocks.push(
-        isSearch
+        richLine
+          ? 'No captured messages exposed rich content.'
+          : isSearch
           ? 'No message results were exposed.'
           : 'No messages were exposed in the loaded conversation.'
       );
@@ -1972,13 +2023,17 @@ function renderThread(compact) {
     `Thread${destination ? ` in ${destination}` : ''}${workspaceSuffix(compact)}${reference ? `\nReference: ${reference}` : ''}${channel ? `\nBack to channel: ${channel}` : ''}`,
     `Root message\n${root.block}`,
   ];
+  const richLine = richSelectionLine(compact);
+  if (richLine) blocks.push(richLine);
   const summary = replies.length
     ? batch
       ? `${replyCount(replies.length)} across ${countLabel(batch.completedPages, 'page')}`
       : paginated
         ? `${replyCount(replies.length)} on this page`
         : `${replies.length} captured ${replies.length === 1 ? 'reply' : 'replies'}`
-    : 'No replies were exposed';
+    : richLine
+      ? 'No captured replies exposed rich content'
+      : 'No replies were exposed';
   blocks.push(
     `Replies\n${summary}; ${total === null ? 'total reply count not exposed' : `Slack shows ${replyCount(total)}`}.`
   );
@@ -2054,6 +2109,8 @@ function renderSearch(compact) {
     .join(' · ');
   if (summary) lines.push(summary);
   if (total === 0 && list(compact.messages).length === 0 && !batch) {
+    const richLine = richSelectionLine(compact);
+    if (richLine) lines.push(richLine);
     lines.push('No results.', ...coverageLines(compact, 'search'));
     return lines.join('\n');
   }
@@ -2431,7 +2488,12 @@ export function formatOutput(compact, format = 'text', receipt = undefined) {
   if (semantic.searchTranslation) {
     text += `\n\nEmoji query: ${shortInline(semantic.searchTranslation.requestedQuery, 160)} → ${shortInline(semantic.searchTranslation.submittedQuery, 200)}`;
   }
-  return interaction?.mode === 'foreground'
-    ? `${text}\n\nForeground interaction requested; no automatic retry.`
-    : text;
+  if (interaction?.mode !== 'foreground') return text;
+  if (interaction.reason === 'covered-window') {
+    const note = interaction.activated === true
+      ? 'Slack came to the foreground because its window was fully covered.'
+      : 'Slack needed foreground access because its window was fully covered.';
+    return `${text}\n\nNote: ${note}`;
+  }
+  return `${text}\n\nForeground interaction requested; no automatic retry.`;
 }

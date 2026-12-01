@@ -3213,6 +3213,7 @@ do {
     check(!option(role), "encoded label cannot authorize a non-suggestion role")
   }
   check(option("AXMenuItem"), "menu-item picker options are supported alongside static-text options")
+  check(option("AXMenuItem",suggestionID,encoded,required + [darkSearchQueryOption,pseudo]) && !option("AXMenuItem",suggestionID,encoded,required + [darkSearchQueryOption,darkSearchQueryOption]), "the observed dark-theme marker preserves exact query option shape")
   check(suggestionRole("AXStaticText") && suggestionRole("AXMenuItem"), "both observed picker option roles are suggestions")
   for role in ["", "AXButton", "AXGroup", "AXLink", "AXMenu", "axmenuitem"] {
     check(!suggestionRole(role), "only the two observed picker option roles are suggestions")
@@ -3259,6 +3260,8 @@ do {
       check(!value(observed,query,1,total,true,true), "missing or multiple expected options cannot authorize input")
     }
   }
+  check(encodedSearchQueryValue(query,query,queryOptionCount:2,expectedOptionCount:1,expectedPseudoSelected:true,expectedSelected:false,verifiedDarkAlternative:true), "one verified alternate can coexist with a unique pseudo-selected exact dark-theme query")
+  check(encodedSearchQueryValue(query,query,queryOptionCount:2,expectedOptionCount:1,expectedPseudoSelected:false,expectedSelected:true,verifiedDarkAlternative:true) && !encodedSearchQueryValue(query,query,queryOptionCount:2,expectedOptionCount:1,expectedPseudoSelected:false,expectedSelected:false,verifiedDarkAlternative:true) && !encodedSearchQueryValue(query + " \u{2014} Search",query,queryOptionCount:2,expectedOptionCount:1,expectedPseudoSelected:true,expectedSelected:false,verifiedDarkAlternative:true), "the alternate shape requires a literal field and selection of the exact query")
   for observed in ["", "alpha beta", "\"alpha\" beta", "\"Alpha beta\"", " &quot;alpha beta&quot;", "&quot;alpha beta&quot;", query + " ", " " + query, query + " \u{2014} Search extra", query + "\u{2014} Search", query + " \u{2014} Other", query + " \u{2014} Search \u{2014} Search", query + "\n"] {
     check(!value(observed,query,1,1,true,true), "changed literal query or unknown suffix cannot corroborate an encoded label")
   }
@@ -5454,6 +5457,11 @@ do {
   check(pieces.count == 4 && pieces.reduce(0) { $0 + $1.width * $1.height } == 100 * 100 - 20 * 20 && !pieces.contains { first in pieces.contains { $0 != first && $0.intersects(first) } }, "a cover inside the rectangle leaves four disjoint pieces around it")
   check(coveredByForegroundMessage(atStart: true).contains("--interaction=foreground") && coveredByForegroundMessage(atStart: true).hasSuffix("No input was sent"), "a foreground window that covers Slack entirely stops with the two ways forward")
   check(!coveredByForegroundMessage(atStart: false).contains("No input was sent") && coveredByForegroundMessage(atStart: false).contains("earlier input in this command may have taken effect"), "the same stop between input steps never claims that nothing was sent")
+  let coveredAtLaunch = ForegroundWindowCoversSlack(atStart: true)
+  let coveredMidCommand = ForegroundWindowCoversSlack(atStart: false)
+  check(coveredWindowRecoveryOperations.allSatisfy { recoverCoveredWindowAtLaunch(coveredAtLaunch, operation: $0, strictBackground: false) }, "default navigation and reads can recover from coverage before command input")
+  check(!recoverCoveredWindowAtLaunch(coveredAtLaunch, operation: "search", strictBackground: true) && !recoverCoveredWindowAtLaunch(coveredMidCommand, operation: "search", strictBackground: false), "explicit background and mid-command coverage never activate Slack")
+  check(["inspect", "permissions", "send", "edit", "delete", "save-media", "switch-workspace"].allSatisfy { !recoverCoveredWindowAtLaunch(coveredAtLaunch, operation: $0, strictBackground: false) }, "inspection, composition, downloads and standalone workspace switching do not opt into activation")
   check(windowFullyCovered(slackWindow, usable: [], above: []), "with no readable screen area the geometry says covered, so the caller skips the check rather than trusting it")
   let ready = SendFallbackEvidence(sameEditor: true, sameSend: true, textReadsBack: true, newRows: 0, windowMatches: true, noModal: true)
   check(sendFallbackBlocker(ready) == nil, "an ignored Send now press may take one Return when nothing has changed")
@@ -5499,7 +5507,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6334 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6340 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

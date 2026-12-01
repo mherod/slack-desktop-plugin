@@ -15,7 +15,7 @@ With this plugin, your assistant can:
 - save an attachment through Slack's own Download control
 - send, edit or delete **your own** messages when you ask it to
 
-It works in the background by default and doesn't take focus from the app you're using. Foreground mode is used only when you allow it for a specific command.
+It starts in the background. If the foreground window completely covers Slack, a read can bring Slack forward once so it can finish. Use `--interaction=background` to keep desktop focus on your current app.
 
 > [!IMPORTANT]
 > The plugin never reacts to messages, uploads files, plays media, changes Slack settings or changes channel membership.
@@ -89,9 +89,9 @@ All commands go through one entrypoint, `bun skills/slack-desktop/scripts/slack.
 |---|---|
 | Setup and diagnosis | `permissions [--request]`, `inspect`, `inspect --ui [--filter=TEXT] [--limit=N] [--depth=N]` |
 | Workspaces | `workspaces`, `current-workspace`, `switch-workspace TARGET` |
-| Conversations | `channels`, `dms [--filter=TEXT]`, `dms --search=TEXT --allow-clipboard`, `browse-channels`, `browse-people` |
+| Conversations | `channels [--unread]`, `dms [--unread] [--filter=TEXT]`, `dms --search=TEXT --allow-clipboard`, `browse-channels`, `browse-people` |
 | Reading | `read-channel NAME`, `read-dm NAME\|@HANDLE\|group:ID`, `read-thread REF`, `members NAME`, `close-thread`, `close-members` |
-| Search | `search QUERY` (Slack query syntax such as `in:channel` and `"exact phrase"` works) |
+| Search | `search QUERY [--rich-only]` (Slack query syntax such as `in:channel` and `"exact phrase"` works) |
 | Attachments | `read-media REF`, `read-transcript REF`, `save-media REF --output=PATH [--original]` |
 | Your messages | `send TARGET --text=TEXT`, `edit REF --text=TEXT`, `delete REF --confirm-delete` |
 

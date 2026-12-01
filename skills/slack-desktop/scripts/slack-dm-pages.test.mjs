@@ -215,6 +215,19 @@ describe('DMs recent list ancestry', () => {
       expect(read(f).dms.map((dm) => dm.id)).toEqual(['DA']);
     }
   });
+
+  test('retains an unknown unread filter state for the observed empty-value toggle', () => {
+    const f = withHeaderFilter(fixture([person('DA', 'Alex')]));
+    Object.assign(f.unread, { subrole: 'AXToggleButton', stateValue: '', selected: false });
+    Object.assign(f.frame.dmPagination.scope, {
+      unreadOnly: null,
+      unreadToggleLabel: 'Filter by unread messages; 0 unread',
+    });
+    expect(read(f).coverage.filters).toEqual({ query: '', unreadOnly: null });
+
+    f.unread.subrole = '';
+    expect(() => read(f)).toThrow('filter state');
+  });
 });
 
 describe('DMs header destination wrapper', () => {

@@ -510,6 +510,11 @@ struct CaptureRead {
       let scalar = values[3] as? String ?? (values[3] as? NSNumber)?.stringValue
       row["stateValue"] = scalar as Any? ?? NSNull()
       row["selected"] = (values[8] as? Bool) as Any? ?? NSNull()
+      if role == "AXCheckBox", scalar == "",
+        (values[6] as? [String])?.contains("p-unreads_toggle") == true
+      {
+        row["subrole"] = string(element, kAXSubroleAttribute)
+      }
     }
     if role == "AXTextField" { row["stateValue"] = (values[3] as? String) as Any? ?? NSNull() }
     if role == "AXRow" { row["expanded"] = (values[9] as? Bool) as Any? ?? NSNull() }

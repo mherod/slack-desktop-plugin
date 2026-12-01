@@ -1,5 +1,5 @@
-// Explicit interaction selection. Never replay a failed command in another mode.
-const foregroundCommands = new Set([
+// These reads may recover before input. The native helper owns that decision.
+export const coveredWindowRecoveryCommands = new Set([
   'channels',
   'dms',
   'channel',
@@ -8,6 +8,10 @@ const foregroundCommands = new Set([
   'read-dm',
   'read-thread',
   'read-transcript',
+]);
+
+const foregroundCommands = new Set([
+  ...coveredWindowRecoveryCommands,
   'save-media',
   'switch-workspace',
 ]);
@@ -44,6 +48,7 @@ export function nativeCommandArgs({
   confirmDelete,
   ui,
   interaction,
+  strictBackground,
   workspaceTarget,
 }) {
   const nativeArgs = page
@@ -63,9 +68,15 @@ export function nativeCommandArgs({
   }
   // Select and pin the requested workspace in the same native process as the
   // command. Never spawn a separate switch followed by an unbound read.
-  const commandArgs = nativeInteractionArgs(nativeArgs, interaction);
+  const commandArgs = strictBackground
+    ? ['--interaction=background', ...nativeArgs]
+    : nativeInteractionArgs(nativeArgs, interaction);
   if (workspaceTarget !== undefined)
-    commandArgs.splice(interaction === 'foreground' ? 1 : 0, 0, `--workspace=${workspaceTarget}`);
+    commandArgs.splice(
+      strictBackground || interaction === 'foreground' ? 1 : 0,
+      0,
+      `--workspace=${workspaceTarget}`
+    );
   return commandArgs;
 }
 

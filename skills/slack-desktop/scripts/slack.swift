@@ -1249,29 +1249,40 @@ func encodedSearchQueryOption(
   _ role: String, _ id: String, _ name: String, _ names: [String], _ query: String
 ) -> Bool {
   let expected = searchPickerQueryLabel(query)
+  return expected != "Search for: \(query)" && name == expected
+    && encodedSearchQueryOptionShape(role, id, names)
+}
+let darkSearchQueryOption = "c-search_autocomplete__suggestion_item--dark"
+func encodedSearchQueryOptionShape(_ role: String, _ id: String, _ names: [String]) -> Bool {
   let required = [
     "c-search_autocomplete__suggestion_item",
     "c-search_autocomplete__suggestion_item--query",
     "c-search_autocomplete__suggestion_item--query--icon-standalone",
     "c-search_autocomplete__suggestion_item_left_aligned",
   ]
-  return expected != "Search for: \(query)" && name == expected && suggestionRole(role)
+  let appearance = names.filter { $0 == darkSearchQueryOption }
+  let structure = names.filter { $0 != darkSearchQueryOption }.sorted()
+  return appearance.count <= 1 && suggestionRole(role)
     && id.range(
       of: #"^c-search_autocomplete__suggestion_(0|[1-9][0-9]*)$"#,
       options: .regularExpression) == id.startIndex..<id.endIndex
-    && (names.sorted() == required.sorted()
-      || names.sorted()
+    && (structure == required.sorted()
+      || structure
         == (required + ["c-search_autocomplete__suggestion_item--pseudo-selected"]).sorted()
-      || names.sorted()
+      || structure
         == (required + ["c-search_autocomplete__suggestion_item--selected"]).sorted())
 }
 func encodedSearchQueryValue(
   _ value: String, _ query: String, queryOptionCount: Int, expectedOptionCount: Int,
-  expectedPseudoSelected: Bool, expectedSelected: Bool
+  expectedPseudoSelected: Bool, expectedSelected: Bool, verifiedDarkAlternative: Bool = false
 ) -> Bool {
   guard !query.isEmpty, searchPickerQueryLabel(query) != "Search for: \(query)",
-    queryOptionCount == 1, expectedOptionCount == 1
+    expectedOptionCount == 1
   else { return false }
+  if queryOptionCount == 2 {
+    return verifiedDarkAlternative && (expectedPseudoSelected || expectedSelected) && value == query
+  }
+  guard queryOptionCount == 1 else { return false }
   return value == query
     || (value == "\(query) — Search" && (expectedPseudoSelected || expectedSelected))
 }
@@ -1503,17 +1514,45 @@ func searchOrNavigate(
       if allowPending && queryOptions.isEmpty { return [] }
       let fields = try queryFields(root)
       let expected = matches.first?.element
-      try require(
-        fields.count == 1
-          && encodedSearchQueryValue(
-            string(fields[0].element, kAXValueAttribute), query,
-            queryOptionCount: queryOptions.count, expectedOptionCount: matches.count,
-            expectedPseudoSelected: expected.map {
-              classes($0).contains("c-search_autocomplete__suggestion_item--pseudo-selected")
-            } ?? false,
-            expectedSelected: expected.map { (attr($0, kAXSelectedAttribute) as? Bool) == true }
-              ?? false),
-        "Exact encoded search query or option changed; Return withheld")
+      let other = queryOptions.filter { node in
+        expected.map { !CFEqual(node.element, $0) } ?? true
+      }
+      let verifiedDarkAlternative = expected.map { target in
+        guard other.count == 1, role(target) == "AXMenuItem",
+          classes(target).contains(darkSearchQueryOption)
+        else { return false }
+        let alternative = other[0].element
+        let names = classes(alternative)
+        let id = string(alternative, "AXDOMIdentifier")
+        return role(alternative) == "AXMenuItem" && names.contains(darkSearchQueryOption)
+          && id != string(target, "AXDOMIdentifier")
+          && !names.contains("c-search_autocomplete__suggestion_item--selected")
+          && !names.contains("c-search_autocomplete__suggestion_item--pseudo-selected")
+          && (attr(alternative, kAXSelectedAttribute) as? Bool) != true
+          && encodedSearchQueryOptionShape("AXMenuItem", id, names)
+      } ?? false
+      let fieldValue = fields.count == 1 ? string(fields[0].element, kAXValueAttribute) : ""
+      let verified = fields.count == 1 && encodedSearchQueryValue(
+        fieldValue, query, queryOptionCount: queryOptions.count, expectedOptionCount: matches.count,
+        expectedPseudoSelected: expected.map {
+          classes($0).contains("c-search_autocomplete__suggestion_item--pseudo-selected")
+        } ?? false,
+        expectedSelected: expected.map { (attr($0, kAXSelectedAttribute) as? Bool) == true } ?? false,
+        verifiedDarkAlternative: verifiedDarkAlternative)
+      if !verified && firstPickerRejectionStructure == nil {
+        firstPickerRejectionStructure = [
+          "fieldCount": fields.count, "fieldExact": fieldValue == query,
+          "fieldHasSearchSuffix": fieldValue == "\(query) — Search",
+          "queryOptions": queryOptions.prefix(4).map { node in
+            [
+              "role": role(node.element), "classes": classes(node.element).sorted(),
+              "encodedLabel": label(node.element) == searchPickerQueryLabel(query),
+              "literalLabel": label(node.element) == "Search for: \(query)",
+            ] as [String: Any]
+          },
+        ]
+      }
+      try require(verified, "Exact encoded search query or option changed; Return withheld")
     }
     return matches
   }
@@ -9378,11 +9417,21 @@ func dmHubPage(_ root: AXUIElement) throws -> ListingPage {
     unread.count == 1 && role(unread[0].element) == "AXCheckBox"
       && label(unread[0].element).hasPrefix("Filter by unread messages; "),
     "DMs filter controls are unavailable or ambiguous")
+  let unreadElement = unread[0].element
+  let unreadLabel = label(unreadElement)
   guard let filterValue = attr(filters[0].element, kAXValueAttribute) as? String,
-    let unreadValue = scalarValue(unread[0].element), ["0", "1"].contains(unreadValue)
+    let unreadValue = scalarValue(unreadElement)
   else {
     throw Failure(description: "DMs filter values are unavailable")
   }
+  // Some toggle buttons expose a count but omit the on/off value. Keep
+  // that state unknown while verifying its stable label and owning view.
+  let unreadStateUnknown = unreadValue == ""
+    && string(unreadElement, kAXSubroleAttribute) == "AXToggleButton"
+    && (attr(unreadElement, kAXSelectedAttribute) as? Bool) == false
+    && unreadLabel.range(of: #"\AFilter by unread messages; [0-9,]+ unread\z"#, options: .regularExpression) != nil
+  try require(
+    ["0", "1"].contains(unreadValue) || unreadStateUnknown, "DMs filter values are unavailable")
   try require(
     dmHubFilterTextMatches(filterValue, filterText),
     "DMs search contains unverified text or recipient chips; filters were not changed")
@@ -9390,8 +9439,10 @@ func dmHubPage(_ root: AXUIElement) throws -> ListingPage {
     "source": "dms-view", "url": url.absoluteString, "title": label(root),
     "workspaceName": label(wrapper),
     "viewLabel": label(view), "listLabel": label(list), "filterValue": filterValue,
-    "filterText": filterText, "unreadOnly": unreadValue == "1", "tabSelected": true,
+    "filterText": filterText, "unreadOnly": unreadStateUnknown ? NSNull() : unreadValue == "1",
+    "tabSelected": true,
   ]
+  if unreadStateUnknown { scope["unreadToggleLabel"] = unreadLabel }
   if let query = managedDMQueryText(filterValue, filterText) { scope["searchQuery"] = query }
   let scopeKey = try JSONSerialization.data(withJSONObject: scope, options: [.sortedKeys])
   for node in recentNodes where classes(node.element).contains("c-virtual_list__item") {
@@ -11075,11 +11126,10 @@ func firstSearchPage(_ workspace: Workspace, _ query: String, inputDeadline: Dat
         later = nil
       } else {
         stable = nil
-        if let held = later, observed.sameContent(held), let control = observed.previousControl,
+        if let held = later, observed.sameContent(held),
           let page = observed.page, page > 1, rewinds < 20
         {
-          try requireNoModal(workspace.window)
-          try press(control, inputDeadline: inputDeadline)
+          _ = try moveSearchPage(observed, workspace, forward: false, inputDeadline: inputDeadline)
           rewinds += 1
           later = nil
           deadline = min(Date().addingTimeInterval(5), inputDeadline ?? .distantFuture)
@@ -11097,27 +11147,62 @@ func firstSearchPage(_ workspace: Workspace, _ query: String, inputDeadline: Dat
     description:
       "Search submission did not settle on its first result page; no result-page action posted")
 }
-func advanceSearchPage(_ previous: SearchPage, _ workspace: Workspace, inputDeadline: Date? = nil)
+func moveSearchPage(
+  _ previous: SearchPage, _ workspace: Workspace, forward: Bool, inputDeadline: Date? = nil
+)
   throws -> SearchPage
 {
-  guard let expected = previous.nextPage else {
-    throw Failure(description: "Search does not expose a next result page")
+  let label = forward ? "Next page" : "Previous page"
+  let destination = forward ? previous.nextPage : previous.page.flatMap { $0 > 1 ? $0 - 1 : nil }
+  guard let expected = destination else {
+    throw Failure(description: "Search does not expose a result page in that direction")
   }
-  _ = try windowId(workspace.window, workspace.pid)
+  let expectedWindow = try windowId(workspace.window, workspace.pid)
   try requireNoModal(workspace.window)
   try sampleDesktop("before-search-page")
-  let fresh = try searchPage(workspace.root(), previous.query)
-  try require(
-    fresh.sameContent(previous), "Search results or scope changed before paging; no input posted")
-  guard let control = fresh.nextControl else {
-    throw Failure(description: "Search next-page control is unavailable; no input posted")
+  func verifiedControl() throws -> AXUIElement {
+    let fresh = try searchPage(workspace.root(), previous.query)
+    try require(
+      fresh.sameContent(previous), "Search results or scope changed before paging; no page press")
+    guard let control = forward ? fresh.nextControl : fresh.previousControl else {
+      throw Failure(description: "Search \(label) control is unavailable; no page press")
+    }
+    return control
   }
-  try press(control, inputDeadline: inputDeadline)
-  let deadline = min(Date().addingTimeInterval(5), inputDeadline ?? .distantFuture)
-  var stable: SearchPage?
-  repeat {
-    settle()
-    try sampleDesktop("verify-search-page")
+  var control = try verifiedControl()
+  if let frame = try? geometry(control), frame.isEmpty {
+    try require(
+      actions(control).contains("AXScrollToVisible"),
+      "Search \(label) control is clipped and cannot be scrolled into view; no page press")
+    try requireGroupLookupBudget(inputDeadline)
+    try finalWindowInput(
+      expectedWindow, currentWindow: { try windowId(workspace.window, workspace.pid) },
+      noModal: { try requireNoModal(workspace.window) }
+    ) {
+      try require(
+        try interactionAXAction(control, "AXScrollToVisible" as CFString) == .success,
+        "Search \(label) control did not accept scrolling; no page press")
+    }
+    let revealDeadline = min(Date().addingTimeInterval(1), inputDeadline ?? .distantFuture)
+    repeat {
+      settle(0.1)
+      try sampleDesktop("reveal-search-pagination")
+      control = try verifiedControl()
+      if let visible = try? geometry(control), !visible.isEmpty { break }
+    } while Date() < revealDeadline
+    try require(
+      try !geometry(control).isEmpty,
+      "Search \(label) control remained clipped after scrolling; no page press")
+    recoverySteps.append("Scrolled the search pagination control into view before pressing \(label)")
+  }
+  try finalWindowInput(
+    expectedWindow, currentWindow: { try windowId(workspace.window, workspace.pid) },
+    noModal: { try requireNoModal(workspace.window) }
+  ) {
+    try press(control, inputDeadline: inputDeadline)
+  }
+  var stayedOnOriginalPage = true
+  func observeChange() throws -> SearchPage? {
     do {
       let observed = try searchPage(workspace.root(), previous.query)
       try require(
@@ -11127,18 +11212,50 @@ func advanceSearchPage(_ previous: SearchPage, _ workspace: Workspace, inputDead
       try require(
         observed.page == previous.page || observed.page == expected,
         "Search advanced to an unexpected result page")
-      if observed.page == expected && observed.resultKeys != previous.resultKeys {
-        if let stable, observed.sameContent(stable) { return observed }
-        stable = observed
-      } else {
-        stable = nil
-      }
-    } catch is SearchLoading { stable = nil }
-  } while Date() < deadline
+      if !observed.sameContent(previous) { stayedOnOriginalPage = false }
+      if observed.page == expected && observed.resultKeys != previous.resultKeys { return observed }
+    } catch is SearchLoading {
+      stayedOnOriginalPage = false
+    }
+    return nil
+  }
+  func waitForPage() throws -> SearchPage? {
+    let deadline = min(Date().addingTimeInterval(5), inputDeadline ?? .distantFuture)
+    var stable: SearchPage?
+    repeat {
+      settle()
+      try sampleDesktop("verify-search-page")
+      let observed = try observeChange()
+      if let observed, let stable, observed.sameContent(stable) { return observed }
+      stable = observed
+    } while Date() < deadline
+    return nil
+  }
+  if let page = try waitForPage() { return page }
+  // A loading, shifted or partially captured page might still be responding
+  // to AXPress. The Return fallback is only for a continuously unchanged page.
+  if stayedOnOriginalPage {
+    let target = try verifiedControl()
+    _ = try focusReturnActivation(
+      target, workspace, window: expectedWindow, what: "Search \(label)",
+      inputDeadline: inputDeadline, opened: { try observeChange() != nil },
+      beforeReturn: {
+        try require(
+          stayedOnOriginalPage && CFEqual(try verifiedControl(), target),
+          "Search page or pagination control changed; Return withheld")
+      })
+    if let page = try waitForPage() { return page }
+  }
   throw Failure(
     description:
-      "Next-page action attempted once, but a changed stable result page was not verified; inspect before retrying"
+      "Search \(label) was attempted, but a changed stable result page was not verified; inspect before retrying"
   )
+}
+
+func advanceSearchPage(_ previous: SearchPage, _ workspace: Workspace, inputDeadline: Date? = nil)
+  throws -> SearchPage
+{
+  try moveSearchPage(previous, workspace, forward: true, inputDeadline: inputDeadline)
 }
 
 func retryDMHubLoading<T>(_ deadline: Date, _ capture: () throws -> T, wait: () throws -> Void)
@@ -11334,6 +11451,7 @@ do {
   }
   let (interactionMode, parsedArguments) = try interactionArguments(
     scopedArguments)
+  let strictBackground = scopedArguments.first == "--interaction=background"
   if interactionMode == .foreground { foregroundInteraction = ForegroundInteraction() }
   let request = try parseNativeRequest(parsedArguments)
   let arguments = request.arguments
@@ -11354,7 +11472,7 @@ do {
       "workspaces | current-workspace | switch-workspace TARGET: list observed signed-in workspace domains, inspect the current client context, or switch once to an exact observed name/domain. No pagination or clipboard flags. Only switch-workspace accepts explicit foreground mode; background remains default."
     )
     print(
-      "slack.swift inspect [--ui [--filter=TEXT] [--limit=1..500] [--depth=0..40] [--prepare]] | channels | dms [--search=TEXT --allow-clipboard] | read-channel NAME | read-dm NAME_OR_@HANDLE_OR_GROUP:ID_OR_GROUP-NAME:NAME [--allow-clipboard] | read-thread REF_OR_PERMALINK | read-media REF | read-transcript REF | save-media REF | search QUERY | channel NAME | send #CHANNEL|NAME|@HANDLE|group:ID|thread:REF --text=TEXT [--allow-clipboard] | edit REF --text=TEXT | delete REF --confirm-delete | permissions [--request]\nchannels lists exposed sidebar channels; dms lists the current DMs view and preserves its filters; read commands return currently loaded messages, not full history. Duplicate DM names require an exact @handle; group DMs use the group:ID reference emitted by dms. Channels, dms, conversation/thread reads, search and read-transcript accept --pages=1..10; transcript paging uses only scoped AXScrollToVisible and never presses timestamp/text buttons; read-media inspects currently exposed attachment metadata without input and accepts no paging flags; only conversation/thread reads accept --before=REF or --after=REF.\npermissions checks process trust and bounded real Slack AX role/children reads without input, scoped to the current execution context. Verify approved host execution before treating denied access as missing macOS setup. ready also requires post-event access; readable AX without it is inspection-only (exit 0). Missing trust or AX API disabled exits 3; missing/ambiguous Slack or other failed AX probes report unavailable and exit 1. --request explicitly requests the permission prompt/settings for missing trust or an API-disabled probe; it never grants access or resumes a command.\nsave-media requests one verified Download control after wrapper authorization and monitors background state until wrapper completion; it never opens the saved file.\nBackground is the default and never activates Slack, moves the cursor or opens settings. Slack stops reporting changes while its window is completely covered, so a fully covered Slack window is moved directly behind the foreground window, which stays on top with keyboard focus; a foreground window that covers Slack entirely stops the command instead. Prefix --interaction=foreground explicitly activates the pinned running Slack app once for a navigation/read/search/save command, then keeps the same source-verified AX and window/PID-targeted input. It leaves current focus unchanged afterward and stops on an observed app switch; no command is replayed automatically. inspect, read-media and permissions do not accept foreground interaction. Keys are window/PID-targeted after verifying the exact control. Direct DMs autocomplete search uses guarded temporary clipboard contents and Shift+Insert only with --allow-clipboard; --search= clears the query without clipboard use. Output is private live UI content."
+      "slack.swift inspect [--ui [--filter=TEXT] [--limit=1..500] [--depth=0..40] [--prepare]] | channels | dms [--search=TEXT --allow-clipboard] | read-channel NAME | read-dm NAME_OR_@HANDLE_OR_GROUP:ID_OR_GROUP-NAME:NAME [--allow-clipboard] | read-thread REF_OR_PERMALINK | read-media REF | read-transcript REF | save-media REF | search QUERY | channel NAME | send #CHANNEL|NAME|@HANDLE|group:ID|thread:REF --text=TEXT [--allow-clipboard] | edit REF --text=TEXT | delete REF --confirm-delete | permissions [--request]\nchannels lists exposed sidebar channels; dms lists the current DMs view and preserves its filters; read commands return currently loaded messages, not full history. Duplicate DM names require an exact @handle; group DMs use the group:ID reference emitted by dms. Channels, dms, conversation/thread reads, search and read-transcript accept --pages=1..10; transcript paging uses only scoped AXScrollToVisible and never presses timestamp/text buttons; read-media inspects currently exposed attachment metadata without input and accepts no paging flags; only conversation/thread reads accept --before=REF or --after=REF.\npermissions checks process trust and bounded real Slack AX role/children reads without input, scoped to the current execution context. Verify approved host execution before treating denied access as missing macOS setup. ready also requires post-event access; readable AX without it is inspection-only (exit 0). Missing trust or AX API disabled exits 3; missing/ambiguous Slack or other failed AX probes report unavailable and exit 1. --request explicitly requests the permission prompt/settings for missing trust or an API-disabled probe; it never grants access or resumes a command.\nsave-media requests one verified Download control after wrapper authorization and monitors background state until wrapper completion; it never opens the saved file.\nCommands start in the background. If the foreground window fully covers Slack, a supported read, list or search can activate the pinned Slack process once before input. Prefix --interaction=background to keep desktop focus. Prefix --interaction=foreground explicitly activates the pinned running Slack app once for a navigation/read/search/save command, then keeps the same source-verified AX and window/PID-targeted input. It leaves current focus unchanged afterward and stops on an observed app switch; no command is replayed automatically. inspect, read-media and permissions do not accept foreground interaction. Keys are window/PID-targeted after verifying the exact control. Direct DMs autocomplete search uses guarded temporary clipboard contents and Shift+Insert only with --allow-clipboard; --search= clears the query without clipboard use. Output is private live UI content."
     )
     exit(0)
   }
@@ -11386,8 +11504,15 @@ do {
   try sampleDesktop("start")
   let accessibilityProbe = slackAXProbe(app, running.processIdentifier)
   if accessibilityProbe.accessible {
-    try beginCoveredWindowWatch(
-      app, running.processIdentifier, inspectOnly: uiOptions != nil || arguments[0] == "inspect")
+    do {
+      try beginCoveredWindowWatch(
+        app, running.processIdentifier, inspectOnly: uiOptions != nil || arguments[0] == "inspect")
+    } catch let coverage as ForegroundWindowCoversSlack
+      where recoverCoveredWindowAtLaunch(
+        coverage, operation: arguments[0], strictBackground: strictBackground)
+    {
+      foregroundInteraction = ForegroundInteraction(reason: "covered-window")
+    }
   }
   if let uiOptions {
     if uiOptions.prepare && !accessibilityProbe.accessible {

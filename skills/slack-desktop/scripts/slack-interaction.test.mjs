@@ -8,7 +8,26 @@ import {
   nativeCommandArgs,
   nativeInteractionArgs,
 } from './slack-interaction.mjs';
+import { formatOutput, parseCLI } from './slack-format.mjs';
 import { saveMedia } from './slack-save-runner.mjs';
+
+test('explicit background navigation is forwarded before workspace scope', () => {
+  const args = ['search', 'calendar', '--workspace=Example Team'];
+  expect(nativeCommandArgs(parseCLI(args))).toEqual([
+    '--workspace=Example Team', 'search', 'calendar',
+  ]);
+  expect(nativeCommandArgs(parseCLI([...args, '--interaction=background']))).toEqual([
+    '--interaction=background', '--workspace=Example Team', 'search', 'calendar',
+  ]);
+});
+
+test('automatic foreground recovery is visible in text and compact JSON', () => {
+  const result = { status: 'stopped', error: 'Search scope changed' };
+  const interaction = { mode: 'foreground', reason: 'covered-window', activated: true };
+  const receipt = { ...result, interaction };
+  expect(formatOutput(result, 'text', receipt)).toContain('Slack came to the foreground');
+  expect(JSON.parse(formatOutput(result, 'json', receipt)).interaction).toEqual(interaction);
+});
 
 test('native command arguments keep flag order, then the interaction and workspace prefixes', () => {
   expect(
