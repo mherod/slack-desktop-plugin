@@ -4965,6 +4965,41 @@ for (classes,value) in [(workspaceBaseClasses,"1" as String?), (workspaceBaseCla
   rejectWorkspace { _ = try workspaceChecked(classes,value) }
 }
 let workspaceBefore = WorkspaceView(url:"https://app.slack.com/client/EONE/CONE",name:"One",windowId:12)
+do {
+  var searchVisible = true
+  var popupOwned = false
+  var candidates = [1]
+  var fallbackCalls = 0
+  func resolve(_ allowed: Bool, retaining: Int? = 1) throws -> Int {
+    try withWorkspaceSelectorFallback(allowed: allowed) {
+      if searchVisible { return 1 }
+      throw SlackSearchSurfaceUnavailable()
+    } selector: {
+      fallbackCalls += 1
+      return try verifiedWorkspaceSelectorClient(candidates) {
+        retaining == nil || $0 == retaining
+      } verifyPopup: { _ in popupOwned }
+    }
+  }
+  check(try resolve(true) == 1 && fallbackCalls == 0, "normal Search discovery does not probe a popup")
+  searchVisible = false; popupOwned = true
+  check(try resolve(true) == 1 && fallbackCalls == 1, "workspace operation retains the same client after an owned popup hides Search")
+  check(try resolve(true, retaining: nil) == 1, "a uniquely verified pre-existing popup can establish the initial workspace client")
+  rejectWorkspace { _ = try resolve(false) }
+  popupOwned = false
+  rejectWorkspace { _ = try resolve(true) }
+  popupOwned = true; candidates = [2]
+  rejectWorkspace { _ = try resolve(true) }
+  candidates = [1,2]
+  rejectWorkspace { _ = try resolve(true) }
+  var close = WorkspaceSelectorCloseState.ready
+  check(close.begin() && close == .withheld, "an owned cleanup starts with input withheld until Escape is posted")
+  check(!close.begin() && close == .withheld, "a failed cleanup preflight is not repeated")
+  close = .unverified
+  check(!close.begin() && close == .unverified, "a posted Escape is not replayed on uncertain closure")
+  close = .closed
+  check(!close.begin() && close == .closed, "a verified closure cannot issue another Escape")
+}
 let workspaceAfter = WorkspaceView(url:"https://app.slack.com/client/TTWO/CTWO",name:"Two",windowId:12)
 let workspaceAfterRows = [WorkspaceRow(name:"One",domain:"one.slack.com",current:false), WorkspaceRow(name:"Two",domain:"two.slack.com",current:true)]
 try verifyWorkspaceTransition(workspaceBefore,workspaceAfter,workspaceRows,workspaceAfterRows,workspaceRows[1]); count += 1
@@ -5507,7 +5542,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6340 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6351 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

@@ -25,6 +25,7 @@ const semanticKeys = new Set([
   'workspaces',
   'switch',
   'workspaceSwitchMayHaveBeenRequested',
+  'workspaceSelector',
   'workspaceSelection',
   'requestedWorkspace',
   'conversation',
@@ -1009,6 +1010,12 @@ function workspaceFailureLines(compact) {
     : candidates.length > shown
       ? `Candidates: showing ${shown} of ${candidates.length} observed; use --format=json for all ${candidates.length} returned candidates.`
       : '';
+  const selectorNote = {
+    closed: 'The helper verified that its workspace selector closed.',
+    withheld: 'Workspace selector cleanup was withheld. The selector may still be open.',
+    unverified: 'The helper requested workspace selector closure. The selector may still be open.',
+    preserved: 'The helper left the pre-existing workspace selector alone.',
+  }[compact.workspaceSelector?.cleanup];
   return [
     compact.workspace ? `Current workspace: ${workspaceLabel(compact.workspace)}` : '',
     compact.workspaceSwitchMayHaveBeenRequested === true
@@ -1016,6 +1023,7 @@ function workspaceFailureLines(compact) {
       : compact.workspaceSwitchMayHaveBeenRequested === false
         ? 'No workspace-switch action was attempted.'
         : '',
+    selectorNote,
     ...workspaceRows(candidates, 8),
     candidateNote,
   ].filter(Boolean);

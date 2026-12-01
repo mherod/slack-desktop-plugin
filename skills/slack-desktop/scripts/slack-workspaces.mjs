@@ -220,6 +220,19 @@ export function compactWorkspaces(receipt, operation, requested) {
     ...(receipt.interaction ? { interaction: receipt.interaction } : {}),
   };
   if (receipt.status === 'stopped') {
+    let workspaceSelector;
+    if (receipt.selector?.cleanup !== undefined) {
+      const { opened, reused, verificationOpened, closed, cleanup, layout } = selectorState(receipt);
+      const owned = opened || verificationOpened;
+      requireState(
+        layout === undefined &&
+          ((cleanup === 'closed' && owned && closed) ||
+            (['withheld', 'unverified'].includes(cleanup) && owned && !closed) ||
+            (cleanup === 'preserved' && reused && !owned && !closed)),
+        'Workspace selector cleanup evidence is inconsistent'
+      );
+      workspaceSelector = { opened, reused, verificationOpened, closed, cleanup };
+    }
     return {
       ...base,
       error: typeof receipt.error === 'string' ? receipt.error : 'Workspace command stopped',
@@ -228,6 +241,7 @@ export function compactWorkspaces(receipt, operation, requested) {
           ? receipt.next
           : 'Inspect the current workspace before any retry; do not replay an uncertain switch.',
       workspaceSwitchMayHaveBeenRequested: mayHaveBeenRequested,
+      ...(workspaceSelector ? { workspaceSelector } : {}),
     };
   }
   const selector = selectorState(receipt);

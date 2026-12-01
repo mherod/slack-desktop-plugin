@@ -330,7 +330,9 @@ struct WorkspaceSelector {
   let elements: [AXUIElement]
 }
 func workspaceView(_ workspace: Workspace) throws -> WorkspaceView {
-  let root = try workspace.root()
+  try workspaceView(in: workspace.root(), window: workspace.window, pid: workspace.pid)
+}
+func workspaceView(in root: AXUIElement, window: AXUIElement, pid: pid_t) throws -> WorkspaceView {
   let nodes = try tree(root)
   let wrappers = nodes.filter { classes($0.element).contains("p-client_workspace_wrapper") }
   try require(
@@ -343,8 +345,7 @@ func workspaceView(_ workspace: Workspace) throws -> WorkspaceView {
     throw Failure(description: "Current workspace URL is unavailable")
   }
   _ = try workspaceContext(url.absoluteString)
-  return WorkspaceView(
-    url: url.absoluteString, name: name, windowId: try windowId(workspace.window, workspace.pid))
+  return WorkspaceView(url: url.absoluteString, name: name, windowId: try windowId(window, pid))
 }
 // Focus styling may remain after focus moves away. This one observed class is
 // cosmetic; workspace identity still comes from the verified wrapper and menu.
@@ -358,7 +359,9 @@ func workspaceSwitcherShapeMatches(
     && names.count == expected.count && Set(names) == Set(expected)
 }
 func workspaceControl(_ workspace: Workspace) throws -> (AXUIElement, AXUIElement) {
-  let root = try workspace.root()
+  try workspaceControl(in: workspace.root())
+}
+func workspaceControl(in root: AXUIElement) throws -> (AXUIElement, AXUIElement) {
   let controls = try tree(root).filter { classes($0.element).contains("p-account_switcher") }
   try require(controls.count == 1, "Workspace switcher is unavailable or ambiguous")
   let control = controls[0].element
@@ -389,7 +392,8 @@ func workspaceControl(_ workspace: Workspace) throws -> (AXUIElement, AXUIElemen
   }
   let wrapper = wrapperRaw as! AXUIElement
   try require(
-    classes(wrapper) == ["p-client_workspace_wrapper"] && role(wrapper) == "AXGroup",
+    classes(wrapper) == ["p-client_workspace_wrapper"] && role(wrapper) == "AXGroup"
+      && ancestor(wrapper, matching: { CFEqual($0, root) }) != nil,
     "Workspace switcher has foreign wrapper")
   let owned = try workspaceChildren(owner)
   try require(
@@ -422,7 +426,10 @@ func workspaceRailEntry(
   return (name, current)
 }
 func workspacePopupPresent(_ workspace: Workspace) throws -> Bool {
-  try tree(workspace.root()).contains { classes($0.element).contains("p-account_switcher") }
+  try workspacePopupPresent(in: workspace.root())
+}
+func workspacePopupPresent(in root: AXUIElement) throws -> Bool {
+  try tree(root).contains { classes($0.element).contains("p-account_switcher") }
 }
 // Slack shows either a pop-up account switcher or a persistent rail of
 // workspace buttons. The rail has no domains and is never opened or closed.
@@ -457,19 +464,10 @@ func workspaceRail(_ workspace: Workspace) throws -> WorkspaceRail? {
   return WorkspaceRail(group: group, rows: rows, elements: elements)
 }
 func workspaceSelector(_ workspace: Workspace) throws -> WorkspaceSelector? {
+  let root = try workspace.root()
   // With only a rail there is no pop-up selector that could be open.
-  if !(try workspacePopupPresent(workspace)), try workspaceRail(workspace) != nil { return nil }
-  let (control, owner) = try workspaceControl(workspace)
-  let peers = try workspaceChildren(owner).filter { !CFEqual($0, control) }
-  if peers.isEmpty { return nil }
-  try require(peers.count == 1, "Workspace selector popover is ambiguous")
-  try workspaceShape(
-    peers[0], "AXGroup",
-    ["ReactModal__Content", "ReactModal__Content--after-open", "popover", "c-popover__content"])
-  let children = try workspaceChildren(peers[0])
-  try require(children.count == 1, "Workspace selector menu is missing or ambiguous")
-  let menu = children[0]
-  try workspaceShape(menu, "AXMenu", ["c-menu__items"])
+  if !(try workspacePopupPresent(in: root)), try workspaceRail(workspace) != nil { return nil }
+  guard let (control, menu) = try workspacePopupMenu(in: root) else { return nil }
   let items = try workspaceChildren(menu)
   try require(items.count >= 2 && items.count <= 65, "Workspace selector inventory exceeds bounds")
   var rows: [WorkspaceRow] = []
@@ -534,20 +532,85 @@ func workspaceSelector(_ workspace: Workspace) throws -> WorkspaceSelector? {
   }
   try require(
     rows.count == items.count - 1, "Workspace selector has no unique terminal addition control")
-  try validateWorkspaceRows(rows, workspaceView(workspace).name)
+  let view = try workspaceView(in: root, window: workspace.window, pid: workspace.pid)
+  try validateWorkspaceRows(rows, view.name)
   return WorkspaceSelector(control: control, menu: menu, rows: rows, elements: elements)
 }
-func workspaceModalState(_ workspace: Workspace, _ owned: AXUIElement?) throws {
-  let blockers = try tree(workspace.window).filter {
+func workspacePopupMenu(in root: AXUIElement) throws -> (AXUIElement, AXUIElement)? {
+  let (control, owner) = try workspaceControl(in: root)
+  let peers = try workspaceChildren(owner).filter { !CFEqual($0, control) }
+  if peers.isEmpty { return nil }
+  try require(peers.count == 1, "Workspace selector popover is ambiguous")
+  try workspaceShape(
+    peers[0], "AXGroup",
+    ["ReactModal__Content", "ReactModal__Content--after-open", "popover", "c-popover__content"])
+  let children = try workspaceChildren(peers[0])
+  try require(children.count == 1, "Workspace selector menu is missing or ambiguous")
+  let menu = children[0]
+  try workspaceShape(menu, "AXMenu", ["c-menu__items"])
+  return (control, menu)
+}
+func workspaceModalBlockers(_ window: AXUIElement) throws -> [AXUIElement] {
+  try tree(window).filter {
     ["AXDialog", "AXSheet", "AXMenu"].contains(role($0.element))
       || string($0.element, kAXSubroleAttribute) == "AXDialog"
       || (attr($0.element, "AXModal") as? Bool) == true
   }.map { $0.element }
+}
+func requireWorkspaceModalOwnership(_ window: AXUIElement, _ owned: AXUIElement?) throws {
   try require(
-    ownedSurfaceMatches(blockers, owned), "Unowned dialog or menu prevents workspace input")
+    try ownedSurfaceMatches(workspaceModalBlockers(window), owned),
+    "Unowned dialog or menu prevents workspace input")
+}
+func workspaceModalState(_ workspace: Workspace, _ owned: AXUIElement?) throws {
+  try requireWorkspaceModalOwnership(workspace.window, owned)
   try require(
     try queryFields(workspace.root()).isEmpty,
     "Search picker must be closed before workspace navigation")
+}
+// This fallback has no memo entry and is only available to workspace operations.
+// The same control and menu proof applies even when Search is suppressed.
+func withWorkspaceSelectorFallback<T>(
+  allowed: Bool, standard: () throws -> T, selector: () throws -> T
+) throws -> T {
+  do {
+    return try standard()
+  } catch is SlackSearchSurfaceUnavailable where allowed {
+    return try selector()
+  }
+}
+func verifiedWorkspaceSelectorClient<T>(
+  _ candidates: [T], retainedMatches: (T) -> Bool, verifyPopup: (T) throws -> Bool
+) throws -> T {
+  try require(candidates.count <= 1, "Multiple Slack workspace windows are exposed")
+  guard let root = candidates.first else { throw SlackSearchSurfaceUnavailable() }
+  try require(retainedMatches(root), "Slack workspace client was replaced while its selector was open")
+  guard try verifyPopup(root) else { throw SlackSearchSurfaceUnavailable() }
+  return root
+}
+func workspaceSelectorClient(
+  _ app: AXUIElement, _ pid: pid_t, retainedClient: AXUIElement? = nil
+) throws -> AXUIElement {
+  let candidates = try tree(app).compactMap { node -> AXUIElement? in
+    guard role(node.element) == "AXWebArea", let url = slackClientURL(node.element),
+      (try? workspaceContext(url.absoluteString)) != nil
+    else { return nil }
+    return node.element
+  }
+  return try verifiedWorkspaceSelectorClient(candidates) { root in
+    retainedClient.map { CFEqual(root, $0) } ?? true
+  } verifyPopup: { root in
+    guard try workspacePopupPresent(in: root) else { return false }
+    guard let raw = liveAttr(root, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID()
+    else { throw Failure(description: "Workspace selector client has no verified native window") }
+    let window = raw as! AXUIElement
+    _ = try workspaceView(in: root, window: window, pid: pid)
+    guard let (_, menu) = try workspacePopupMenu(in: root) else {
+      return false
+    }
+    try requireWorkspaceModalOwnership(window, menu)
+    return true
+  }
 }
 func requireWorkspaceClosePermission(_ allowed: Bool) throws {
   try require(
@@ -581,9 +644,18 @@ func openWorkspaceSelector(
   while Date() < deadline {
     settle()
     try sampleDesktop("wait-workspace-selector")
-    try require(
-      try workspaceView(workspace) == expected, "Workspace changed while opening selector")
-    if let selector = try workspaceSelector(workspace) { return selector }
+    do {
+      try require(
+        try workspaceView(workspace) == expected, "Workspace changed while opening selector")
+      if let selector = try workspaceSelector(workspace) {
+        try require(
+          CFEqual(selector.control, control), "Workspace switcher was replaced while opening")
+        try requireWorkspaceModalOwnership(workspace.window, selector.menu)
+        return selector
+      }
+    } catch is SlackSearchSurfaceUnavailable {
+      continue
+    }
   }
   throw Failure(description: "Workspace selector did not appear; no automatic retry")
 }
@@ -625,7 +697,7 @@ func postWorkspaceEscape(
 }
 func workspaceSelectorEscape(
   _ selector: WorkspaceSelector, _ workspace: Workspace,
-  _ expected: WorkspaceView, _ deadline: Date
+  _ expected: WorkspaceView, _ deadline: Date, beforeEscape: () -> Void
 ) throws {
   try sampleDesktop("before-workspace-selector-escape")
   func event(_ type: NSEvent.EventType) -> CGEvent? {
@@ -669,24 +741,31 @@ func workspaceSelectorEscape(
           try requireForegroundInput()
         })
     },
-    down: { down.postToPid(workspace.pid) },
+    down: {
+      beforeEscape()
+      down.postToPid(workspace.pid)
+    },
     up: { (event(.keyUp) ?? emergencyUp).postToPid(workspace.pid) },
     wait: { axPause(until: Date().addingTimeInterval(0.04)) })
   try sampleDesktop("after-workspace-selector-escape")
 }
 func closeWorkspaceSelector(
   _ selector: WorkspaceSelector, _ workspace: Workspace,
-  _ expected: WorkspaceView, _ deadline: Date
+  _ expected: WorkspaceView, _ deadline: Date, beforeEscape: () -> Void
 ) throws {
   // AXCancel and popup AXPress each reported success without closing this menu
   // in live tests. Escape is the sole close strategy, never a chained fallback.
-  try workspaceSelectorEscape(selector, workspace, expected, deadline)
+  try workspaceSelectorEscape(selector, workspace, expected, deadline, beforeEscape: beforeEscape)
   while Date() < deadline {
     settle()
     try sampleDesktop("wait-workspace-selector-close")
-    try require(
-      try workspaceView(workspace) == expected, "Workspace changed while closing selector")
-    if try workspaceSelector(workspace) == nil { return }
+    do {
+      try require(
+        try workspaceView(workspace) == expected, "Workspace changed while closing selector")
+      if try workspaceSelector(workspace) == nil { return }
+    } catch is SlackSearchSurfaceUnavailable {
+      continue
+    }
   }
   throw Failure(description: "Workspace selector closure is unverified; inspect before retrying")
 }
@@ -785,6 +864,14 @@ func workspaceRailCommand(
   }
   throw Failure(description: "Workspace switch destination did not verify; do not replay")
 }
+enum WorkspaceSelectorCloseState: String {
+  case ready, withheld, unverified, closed
+  mutating func begin() -> Bool {
+    guard self == .ready else { return false }
+    self = .withheld
+    return true
+  }
+}
 func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Workspace) throws
   -> [String: Any]
 {
@@ -792,8 +879,9 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
   var opened = false
   var reused = false
   var verificationOpened = false
-  var closed = false
   var attempted = false
+  var closeState = WorkspaceSelectorCloseState.ready
+  var ownedSelector: (selector: WorkspaceSelector, workspace: Workspace, view: WorkspaceView)?
   var result: [String: Any] = [
     "operation": operation, "pid": workspace.pid,
     "observedAt": ISO8601DateFormatter().string(from: Date()),
@@ -801,6 +889,13 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
   if let requested { result["requested"] = requested }
   // Covers one ignored AXPress wait plus the focus-and-Return fallback.
   let deadline = Date().addingTimeInterval(15)
+  func closeOwnedSelector() throws {
+    guard let ownedSelector, closeState.begin() else { return }
+    try closeWorkspaceSelector(
+      ownedSelector.selector, ownedSelector.workspace, ownedSelector.view, deadline,
+      beforeEscape: { closeState = .unverified })
+    closeState = .closed
+  }
   do {
     if operation == "switch-workspace" {
       try require(requested.map(validWorkspaceName) == true, "Workspace target is invalid")
@@ -827,6 +922,7 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
       } else {
         selector = try openWorkspaceSelector(
           workspace, before, deadline, beforePress: { opened = true })
+        ownedSelector = (selector, workspace, before)
       }
       let rowsBefore = selector.rows
       result["before"] = before.receipt(rowsBefore)
@@ -856,13 +952,17 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
               throw Failure(description: "Workspace selector disappeared before selection")
             }
             try require(
-              CFEqual(fresh.menu, selector.menu) && fresh.rows == rowsBefore
+              CFEqual(fresh.control, selector.control) && CFEqual(fresh.menu, selector.menu)
+                && fresh.rows == rowsBefore
                 && CFEqual(fresh.elements[selectedIndex], element),
               "Workspace target changed before selection")
           },
           input: {
             try require(Date() < deadline, "Workspace switch deadline reached; input withheld")
             try requireWorkspaceClosePermission(CGPreflightPostEventAccess())
+            // A destination press can still take effect after the command stops.
+            // The old selector is no longer a safe cleanup target.
+            ownedSelector = nil
             attempted = true
             try press(element)
           })
@@ -871,7 +971,9 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
         while Date() < deadline {
           settle()
           try sampleDesktop("wait-workspace-switch")
-          if let candidate = try? Workspace(workspace.app, workspace.pid) {
+      if let candidate = try? Workspace(
+        workspace.app, workspace.pid, permitsOpenSelector: workspace.permitsOpenSelector)
+      {
             try require(
               CFEqual(candidate.window, workspace.window),
               "Workspace switch opened or selected another native window")
@@ -889,10 +991,10 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
         }
         selector = try openWorkspaceSelector(
           destination, after, deadline, beforePress: { verificationOpened = true })
+        ownedSelector = (selector, destination, after)
         try verifyWorkspaceTransition(before, after, rowsBefore, selector.rows, selected)
         result["after"] = after.receipt(selector.rows)
-        try closeWorkspaceSelector(selector, destination, after, deadline)
-        closed = true
+        try closeOwnedSelector()
         try require(
           try workspaceView(destination) == after, "Workspace changed after final verification")
       } else {
@@ -900,7 +1002,8 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
           throw Failure(description: "Workspace selector disappeared during observation")
         }
         try require(
-          CFEqual(fresh.menu, selector.menu) && fresh.rows == rowsBefore,
+          CFEqual(fresh.control, selector.control) && CFEqual(fresh.menu, selector.menu)
+            && fresh.rows == rowsBefore,
           "Workspace selector changed during observation")
         let after = try workspaceView(workspace)
         try require(before == after, "Workspace changed during selector observation")
@@ -908,10 +1011,7 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
           try verifyWorkspaceTransition(before, after, rowsBefore, fresh.rows, matches[0])
         }
         result["after"] = after.receipt(fresh.rows)
-        if opened {
-          try closeWorkspaceSelector(fresh, workspace, after, deadline)
-          closed = true
-        }
+        try closeOwnedSelector()
         try require(try workspaceView(workspace) == after, "Workspace changed after inspection")
       }
     }
@@ -920,6 +1020,9 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
   } catch {
     result["status"] = "stopped"
     result["error"] = String(describing: error)
+    // Reuse the guarded close route for an observed popup opened here.
+    // A missing identity, an existing popup or a prior close attempt cannot replay Escape.
+    try? closeOwnedSelector()
     result["next"] =
       "Inspect the current workspace and selector before another request; do not replay an uncertain switch."
     if let observation = afterErrorObservation() { result["observation"] = observation }
@@ -927,9 +1030,16 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
   result["switchAttempted"] = attempted
   result["workspaceSwitchMayHaveBeenRequested"] = attempted
   var selectorEvidence: [String: Any] = [
-    "opened": opened, "reused": reused, "verificationOpened": verificationOpened, "closed": closed,
+    "opened": opened, "reused": reused, "verificationOpened": verificationOpened,
+    "closed": closeState == .closed,
   ]
   if rail { selectorEvidence["layout"] = "rail" }
+  if result["status"] as? String == "stopped", !rail, opened || reused || verificationOpened {
+    selectorEvidence["cleanup"] =
+      opened || verificationOpened
+      ? (closeState == .ready ? WorkspaceSelectorCloseState.withheld.rawValue : closeState.rawValue)
+      : "preserved"
+  }
   result["selector"] = selectorEvidence
   result["desktop"] = [
     "samples": desktopSamples, "scope": "bounded desktop samples, not continuous proof",

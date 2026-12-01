@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { compactWorkspaces } from './slack-workspaces.mjs';
+import { formatOutput } from './slack-format.mjs';
 
 // Synthetic identities only. Raw selector observations remain separate from
 // command action evidence so changed receipts cannot authorize a destination.
@@ -524,6 +525,41 @@ describe('workspace choice and failure outputs', () => {
     expect(result.switch).toBeUndefined();
     expect(result.candidates).toBeUndefined();
     expect(result.interaction.ownershipLost).toBe(true);
+  });
+
+  test('stopped selector cleanup is reported separately from switch uncertainty', () => {
+    const value = receipt('workspaces', {
+      status: 'stopped',
+      error: 'Workspace selector changed during observation',
+      selector: {
+        opened: true, reused: false, verificationOpened: false, closed: false,
+        cleanup: 'withheld',
+      },
+    });
+    const result = compactWorkspaces(value, 'workspaces');
+    expect(result.workspaceSwitchMayHaveBeenRequested).toBe(false);
+    expect(result.workspaceSelector).toEqual(value.selector);
+    expect(formatOutput(result)).toContain('Workspace selector cleanup was withheld');
+    expect(JSON.parse(formatOutput(result, 'json')).workspaceSelector).toEqual(value.selector);
+    expect(JSON.parse(formatOutput(result, 'full-json', value)).selector).toEqual(value.selector);
+  });
+
+  test.each([
+    ['closed', true, false, true],
+    ['unverified', true, false, false],
+    ['preserved', false, true, false],
+  ])('stopped selector retains verified cleanup state %s', (cleanup, opened, reused, closed) => {
+    const selector = { opened, reused, verificationOpened: false, closed, cleanup };
+    expect(compact(receipt('workspaces', { status: 'stopped', selector })).workspaceSelector)
+      .toEqual(selector);
+  });
+
+  test('stopped selector cannot claim closure for a reused popup', () => {
+    const selector = {
+      opened: false, reused: true, verificationOpened: false, closed: true, cleanup: 'closed',
+    };
+    expect(() => compact(receipt('workspaces', { status: 'stopped', selector })))
+      .toThrow('Workspace selector cleanup evidence is inconsistent');
   });
 
   test('generic stopped receipt remains available without a claimed identity', () => {

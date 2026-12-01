@@ -245,21 +245,28 @@ func searchButton(_ node: Node) -> Bool {
   role(node.element) == "AXButton"
     && (label(node.element) == "Search" || label(node.element).hasPrefix("Search: "))
 }
+struct SlackSearchSurfaceUnavailable: Error, CustomStringConvertible {
+  let description =
+    "Slack has no ready workspace search surface; finish sign-in or dismiss the blocking window, then retry"
+}
+func slackClientURL(_ element: AXUIElement) -> URL? {
+  let values = liveAttrs(element, [kAXRoleAttribute, kAXURLAttribute])
+  guard values[0] as? String == "AXWebArea", let url = values[1] as? URL,
+    url.host == "app.slack.com"
+  else { return nil }
+  return url
+}
 func mainClient(_ app: AXUIElement) throws -> AXUIElement {
-  func isClient(_ element: AXUIElement) -> Bool {
-    let values = liveAttrs(element, [kAXRoleAttribute, kAXURLAttribute])
-    return values[0] as? String == "AXWebArea" && (values[1] as? URL)?.host == "app.slack.com"
-  }
   func isSurface(_ node: Node) -> Bool {
     searchButton(node) || (role(node.element) == "AXComboBox" && label(node.element) == "Query")
   }
   // Within one quiet interval the proven client is reused after a live check
   // that it is still a Slack client; anything that can change Slack forgets it.
-  if let proven = AXWalkMemo.provenClient(in: app), isClient(proven) { return proven }
+  if let proven = AXWalkMemo.provenClient(in: app), slackClientURL(proven) != nil { return proven }
   // One walk of the app covers every client's subtree: a client owns a search
   // surface when it is on that surface's ancestor chain.
   let nodes = try tree(app)
-  let clients = nodes.indices.filter { isClient(nodes[$0].element) }
+  let clients = nodes.indices.filter { slackClientURL(nodes[$0].element) != nil }
   let clientSet = Set(clients)
   var owners = Set<Int>()
   for index in nodes.indices where owners.count < clients.count {
@@ -277,10 +284,7 @@ func mainClient(_ app: AXUIElement) throws -> AXUIElement {
   let main = try clients.filter { index in
     try owners.contains(index) || tree(nodes[index].element).contains(where: isSurface)
   }.map { nodes[$0] }
-  try require(
-    !main.isEmpty,
-    "Slack has no ready workspace search surface; finish sign-in or dismiss the blocking window, then retry"
-  )
+  if main.isEmpty { throw SlackSearchSurfaceUnavailable() }
   try require(
     main.count == 1,
     "Multiple Slack workspace windows are exposed; leave one workspace window open before retrying")
@@ -290,9 +294,20 @@ func mainClient(_ app: AXUIElement) throws -> AXUIElement {
 var recoverySteps: [String] = []
 // Electron may expose a basic AX tree without actionable controls. Enable full
 // accessibility once; repeated writes restart Electron's two-second debounce.
-func prepareAccessibility(_ app: AXUIElement, control: ((Node) -> Bool)? = nil) throws {
+func prepareAccessibility(
+  _ app: AXUIElement, workspaceSelectorPID: pid_t? = nil, control: ((Node) -> Bool)? = nil
+) throws {
   func ready() -> Bool {
-    guard let root = try? mainClient(app), let nodes = try? tree(root) else { return false }
+    let root: AXUIElement
+    do {
+      root = try mainClient(app)
+    } catch is SlackSearchSurfaceUnavailable {
+      guard let pid = workspaceSelectorPID else { return false }
+      return (try? workspaceSelectorClient(app, pid)) != nil
+    } catch {
+      return false
+    }
+    guard let nodes = try? tree(root) else { return false }
     if control == nil, (try? requireQueryFocus(root)) != nil { return true }
     let targets = nodes.filter(control ?? searchButton)
     return targets.count == 1 && actions(targets[0].element).contains(kAXPressAction)
@@ -709,21 +724,33 @@ func focusReturnActivation(
 // Reacquire renderer roots after transitions, without switching workspace/window.
 struct Workspace {
   let app: AXUIElement
+  let client: AXUIElement
   let window: AXUIElement
   let context: String
   let pid: pid_t
-  init(_ app: AXUIElement, _ pid: pid_t) throws {
-    let root = try mainClient(app)
+  let permitsOpenSelector: Bool
+  init(_ app: AXUIElement, _ pid: pid_t, permitsOpenSelector: Bool = false) throws {
+    let root = try withWorkspaceSelectorFallback(allowed: permitsOpenSelector) {
+      try mainClient(app)
+    } selector: {
+      try workspaceSelectorClient(app, pid)
+    }
     guard let raw = attr(root, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(),
       let url = attr(root, kAXURLAttribute) as? URL, url.pathComponents.count >= 3
     else { throw Failure(description: "Slack workspace/window identity unavailable") }
     self.app = app
+    self.client = root
     self.window = raw as! AXUIElement
     self.pid = pid
+    self.permitsOpenSelector = permitsOpenSelector
     self.context = url.pathComponents.prefix(3).joined(separator: "/")
   }
   func root() throws -> AXUIElement {
-    let root = try mainClient(app)
+    let root = try withWorkspaceSelectorFallback(allowed: permitsOpenSelector) {
+      try mainClient(app)
+    } selector: {
+      try workspaceSelectorClient(app, pid, retainedClient: client)
+    }
     guard let raw = attr(root, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(),
       let url = attr(root, kAXURLAttribute) as? URL
     else { throw Failure(description: "Slack workspace disappeared") }
@@ -11532,8 +11559,10 @@ do {
     exit(accessibilityProbe.exitCode)
   }
   if !accessibilityProbe.accessible { throw SlackAXAccessFailure(probe: accessibilityProbe) }
-  try prepareAccessibility(app)
   let operation = arguments[0]
+  let workspaceOperations = ["workspaces", "current-workspace", "switch-workspace"]
+  let permitsOpenSelector = workspaceOperations.contains(operation) || requestedWorkspace != nil
+  try prepareAccessibility(app, workspaceSelectorPID: permitsOpenSelector ? slackPid : nil)
   let listingOperation = ["channels", "dms"].contains(operation)
   let structured =
     listingOperation || ["read-channel", "read-dm", "read-thread"].contains(operation)
@@ -11541,7 +11570,7 @@ do {
   if operation == "inspect" {
     workspace = try? Workspace(app, running.processIdentifier)
   } else {
-    workspace = try Workspace(app, running.processIdentifier)
+    workspace = try Workspace(app, running.processIdentifier, permitsOpenSelector: permitsOpenSelector)
   }
   if let workspace {
     diagnosticExpectedScope["workspaceContext"] =
@@ -11576,7 +11605,7 @@ do {
       wait: { axPause(until: Date().addingTimeInterval(0.1)) })
     try sampleDesktop("foreground-ready")
   }
-  if ["workspaces", "current-workspace", "switch-workspace"].contains(operation) {
+  if workspaceOperations.contains(operation) {
     let result = try workspaceCommand(
       operation, arguments.count == 2 ? arguments[1] : nil, workspace!)
     try emit(result)
