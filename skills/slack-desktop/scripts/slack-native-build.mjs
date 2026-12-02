@@ -25,6 +25,7 @@ export const SLACK_NATIVE_BUNDLE = descriptor({
     { source: 'native/SlackAX.swift', snapshot: 'SlackAX.swift' },
     { source: 'native/SlackUI.swift', snapshot: 'SlackUI.swift' },
     { source: 'native/SlackInteraction.swift', snapshot: 'SlackInteraction.swift' },
+    { source: 'native/SlackHistory.swift', snapshot: 'SlackHistory.swift' },
     { source: 'native/SlackWorkspaces.swift', snapshot: 'SlackWorkspaces.swift' },
     { source: 'native/SlackViewerRecovery.swift', snapshot: 'SlackViewerRecovery.swift' },
     { source: 'native/SlackCompose.swift', snapshot: 'SlackCompose.swift' },

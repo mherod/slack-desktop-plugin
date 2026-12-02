@@ -241,6 +241,19 @@ describe('logical Slack pagination', () => {
     ).toThrow('verified scrolled edge');
   });
 
+  test.each([false, true])('a recovered overshoot still requires its exact boundary, thread=%s', (thread) => {
+    const f = fixture({ thread, root: false, start: 8, count: 3 });
+    const page = f.page('older', 10, {
+      beforeTimestamps: [ts(10), ts(11)],
+      scrollAttempts: 3,
+    });
+    expect(paginateOutput(f.compact, page).pagination.returnedCount).toBe(2);
+    const missing = fixture({ thread, root: false, start: 7, count: 3 });
+    expect(() => paginateOutput(missing.compact, {
+      ...page, afterTimestamps: missing.native.afterTimestamps,
+    })).toThrow('verified scrolled edge');
+  });
+
   test('older scrolling cannot substitute a surviving newer row for the oldest edge', () => {
     const f = fixture({ start: 1, count: 10 });
     expect(() =>

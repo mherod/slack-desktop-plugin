@@ -2718,12 +2718,7 @@ func threadSources(_ root: AXUIElement, _ requested: MessageLink) throws -> [Thr
 // not among its exposed rows. Nil means no scroll can help: the message is
 // already exposed, or it would sit between exposed rows and is not in this list.
 func threadSourceScrollDirection(_ exposed: [String], _ target: String) -> String? {
-  guard let oldest = exposed.first, let newest = exposed.last, exposed == exposed.sorted(),
-    Set(exposed).count == exposed.count, !exposed.contains(target)
-  else { return nil }
-  if target < oldest { return "older" }
-  if target > newest { return "newer" }
-  return nil
+  historyScrollDirection(exposed, target)
 }
 func threadSourceRows(_ root: AXUIElement, _ requested: MessageLink) throws -> [PageRow]? {
   guard let url = attr(root, kAXURLAttribute) as? URL,
@@ -2762,68 +2757,23 @@ func exposeThreadSource(
 ) throws {
   let target = requested.threadTS ?? requested.messageTS
   let deadline = Date().addingTimeInterval(25)
-  var scrolls = 0
-  defer {
-    if scrolls > 0 {
-      recoverySteps.append("Scrolled the conversation \(scrolls) time(s) \(purpose)")
+  guard try threadSourceRows(workspace.root(), requested) != nil else { return }
+  func read() throws -> [PageRow] {
+    guard let rows = try threadSourceRows(workspace.root(), requested) else {
+      throw Failure(description: "Conversation changed while recovering the thread root")
     }
+    return rows
   }
-  while scrolls < 20 && Date() < deadline {
-    guard let rows = try threadSourceRows(workspace.root(), requested),
-      let direction = threadSourceScrollDirection(rows.map { $0.timestamp }, target)
-    else { return }
-    let before = rows.map { $0.timestamp }
-    let edge = direction == "older" ? rows.first! : rows.last!
-    guard actions(edge.element).contains("AXScrollToVisible") else { return }
-    let window = try windowId(workspace.window, workspace.pid)
-    try requireNoModal(workspace.window)
-    try sampleDesktop("before-thread-source-scroll")
-    var changed = false
-    // The row first; if it already fills the viewport, its own leading or
-    // trailing element (see pageRowEdge) brings the next rows into view.
-    for attempt in 0..<2 where !changed {
-      let scrolled: AXUIElement
-      if attempt == 0 {
-        scrolled = edge.element
-      } else {
-        guard let inner = try pageRowEdge(edge.element, leading: direction == "older") else {
-          break
-        }
-        scrolled = inner
-      }
-      let accepted = try finalWindowInput(
-        window, currentWindow: { try windowId(workspace.window, workspace.pid) },
-        noModal: { try requireNoModal(workspace.window) },
-        verifyControl: {
-          let fresh = try threadSourceRows(workspace.root(), requested) ?? []
-          try require(
-            fresh.map { $0.timestamp } == before
-              && fresh.contains { CFEqual($0.element, edge.element) },
-            "Messages changed before scrolling to the thread root; no scroll posted")
-        },
-        input: { () throws -> AXError in
-          try interactionAXAction(scrolled, "AXScrollToVisible" as CFString)
-        })
-      guard accepted == .success else { return }
-      scrolls += 1
-      let settleDeadline = min(deadline, Date().addingTimeInterval(attempt == 0 ? 3 : 4))
-      var previous = before
-      repeat {
-        settle()
-        try sampleDesktop("verify-thread-source-scroll")
-        // A changed conversation or list shape ends the attempt without more input.
-        guard let current = try threadSourceRows(workspace.root(), requested) else { return }
-        let ids = current.map { $0.timestamp }
-        if ids != before && ids == previous {
-          changed = true
-          break
-        }
-        if ids == before && previous == before && attempt == 0 { break }
-        previous = ids
-      } while Date() < settleDeadline
-    }
-    // No new rows after a scroll: the edge of loaded history, or no progress.
-    if !changed { return }
+  let recovered = try recoverHistoryBoundary(
+    target, deadline: deadline, read: read,
+    scroll: { rows, direction, attempt in
+      try scrollHistoryRows(rows, direction, attempt, workspace, deadline: deadline, read: read)
+    }, wait: {
+      settle()
+      try sampleDesktop("verify-thread-source-scroll")
+    })
+  if recovered.scrolls > 0 {
+    recoverySteps.append("Scrolled the conversation \(recovered.scrolls) time(s) \(purpose)")
   }
 }
 // The thread side pane's own Close button: an enabled header control, nothing else.
@@ -8680,10 +8630,7 @@ struct PageRequest {
     direction == "older" ? timestamp < boundary.messageTS : timestamp > boundary.messageTS
   }
 }
-struct PageRow {
-  let element: AXUIElement
-  let timestamp: String
-}
+typealias PageRow = HistoryRow<AXUIElement>
 // Continuations stay in the currently verified destination: never navigate back
 // to a guessed conversation or reuse whichever list happens to own focus.
 func continuationTarget(
@@ -8846,6 +8793,65 @@ func pageRowNeighbour(_ row: AXUIElement, leading: Bool) throws -> AXUIElement? 
   else { return nil }
   return siblings[neighbour]
 }
+struct HistoryRowsChanged: Error {}
+// Reacquire the exact row and its owned scroll target immediately before input.
+// A changing inventory requests a bounded replan, never a stale AX action.
+func scrollHistoryRows(
+  _ rows: [PageRow], _ direction: String, _ attempt: Int, _ workspace: Workspace,
+  deadline: Date, read: () throws -> [PageRow]
+) throws -> HistoryScrollResult {
+  let before = rows.map { $0.timestamp }
+  guard let edge = direction == "older" ? rows.first : rows.last
+  else { return .unavailable }
+  func control(_ row: PageRow) throws -> AXUIElement? {
+    if attempt == 0 { return row.element }
+    return try attempt == 1
+      ? pageRowEdge(row.element, leading: direction == "older")
+      : pageRowNeighbour(row.element, leading: direction == "older")
+  }
+  guard let scrolled = try control(edge), actions(scrolled).contains("AXScrollToVisible") else {
+    return .unavailable
+  }
+  let window = try windowId(workspace.window, workspace.pid)
+  try sampleDesktop("before-history-scroll")
+  do {
+    let accepted = try finalWindowInput(
+      window, currentWindow: { try windowId(workspace.window, workspace.pid) },
+      noModal: { try requireNoModal(workspace.window) }, verifyControl: {
+        let fresh = try read()
+        guard fresh.map({ $0.timestamp }) == before,
+          let current = fresh.first(where: { $0.timestamp == edge.timestamp }),
+          CFEqual(current.element, edge.element), let target = try control(current),
+          CFEqual(target, scrolled)
+        else { throw HistoryRowsChanged() }
+        try require(Date() < deadline, "History scroll deadline reached; no further input posted")
+      }, input: { try interactionAXAction(scrolled, "AXScrollToVisible" as CFString) })
+    try require(accepted == .success, "Message did not accept background scrolling")
+    return .posted
+  } catch is HistoryRowsChanged {
+    return .stale
+  }
+}
+
+func recoverPageBoundary(
+  _ boundary: String, _ workspace: Workspace, _ target: [String: Any],
+  seconds: TimeInterval = 25, maxScrolls: Int = 20, purpose: String
+) throws -> HistoryRecovery<AXUIElement> {
+  let deadline = Date().addingTimeInterval(seconds)
+  func read() throws -> [PageRow] { try pageRows(workspace.root(), target) }
+  let recovered = try recoverHistoryBoundary(
+    boundary, deadline: deadline, maxScrolls: maxScrolls, read: read,
+    scroll: { rows, direction, attempt in
+      try scrollHistoryRows(rows, direction, attempt, workspace, deadline: deadline, read: read)
+    }, wait: {
+      settle()
+      try sampleDesktop("verify-history-recovery")
+    })
+  if recovered.scrolls > 0 {
+    recoverySteps.append("Scrolled the verified message list \(recovered.scrolls) time(s) \(purpose)")
+  }
+  return recovered
+}
 // A read without a page cursor starts from the newest messages. Slack keeps a
 // conversation where it was last scrolled (a thread-root lookup can leave it
 // days back), so scroll the newest exposed row into view until no newer row
@@ -8920,15 +8926,12 @@ func paginate(_ workspace: Workspace, _ target: [String: Any], _ page: PageReque
 {
   var root = try workspace.root()
   var rows = try pageRows(root, target)
-  // Another read can scroll the open conversation away from a continuation's boundary.
-  // Scroll the main list back toward it within the thread-source bound; only the same
-  // conversation ID is scrolled, and the exposed boundary is still required below.
-  if let page, target["kind"] as? String != "thread",
-    !rows.contains(where: { $0.timestamp == page.boundary.messageTS })
-  {
-    try exposeThreadSource(page.boundary, workspace, purpose: "back to the page cursor")
+  // Restore an offscreen cursor only inside this same verified main or thread
+  // list. A different/closed thread still fails pageRows before any input.
+  if let page, !rows.contains(where: { $0.timestamp == page.boundary.messageTS }) {
+    rows = try recoverPageBoundary(
+      page.boundary.messageTS, workspace, target, purpose: "back to the page cursor").rows
     root = try workspace.root()
-    rows = try pageRows(root, target)
   }
   let before = rows.map { $0.timestamp }
   var attempts = 0
@@ -8958,6 +8961,7 @@ func paginate(_ workspace: Workspace, _ target: [String: Any], _ page: PageReque
         actions(edge.element).contains("AXScrollToVisible"),
         "Message does not expose background scrolling")
       var stable = 0
+      var edgeRecoveries = 0
       // The row itself first. A row that already fills the viewport counts as
       // visible, so that scroll does nothing; its own leading or trailing
       // element then brings the row's far edge, and the next rows, into view.
@@ -8989,7 +8993,7 @@ func paginate(_ workspace: Workspace, _ target: [String: Any], _ page: PageReque
             == .success,
           "Message did not accept background scrolling")
         attempts += 1
-        let deadline = Date().addingTimeInterval(attempt == 0 ? 5 : 3)
+        var deadline = Date().addingTimeInterval(attempt == 0 ? 5 : 3)
         var previous: [String] = []
         stable = 0
         repeat {
@@ -8998,9 +9002,22 @@ func paginate(_ workspace: Workspace, _ target: [String: Any], _ page: PageReque
           root = try workspace.root()
           rows = try pageRows(root, target)
           let ids = rows.map { $0.timestamp }
-          try require(
-            ids.contains(selected.timestamp),
-            "Scrolled edge message is no longer exposed; page continuity is unverified")
+          if !ids.contains(selected.timestamp) {
+            try require(edgeRecoveries == 0, "Scrolled page edge disappeared again; continuity is unverified")
+            edgeRecoveries += 1
+            let recovered = try recoverPageBoundary(
+              selected.timestamp, workspace, target, seconds: 8, maxScrolls: 6,
+              purpose: "back to the scrolled page edge")
+            attempts += recovered.scrolls
+            rows = recovered.rows
+            try require(
+              rows.contains { $0.timestamp == selected.timestamp },
+              "Scrolled edge message could not be recovered; page continuity is unverified")
+            previous = rows.map { $0.timestamp }
+            stable = 0
+            deadline = Date().addingTimeInterval(3)
+            continue
+          }
           stable = ids == previous ? stable + 1 : 0
           previous = ids
           if stable >= 1 && (ids.contains(where: eligible) || ids == before) { break }

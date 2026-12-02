@@ -4270,6 +4270,46 @@ do {
   check(threadSourceScrollDirection(Array(exposed.reversed()),"1700000050.000001") == nil && threadSourceScrollDirection(exposed + [exposed[2]],"1700000400.000001") == nil, "unordered or duplicated rows cannot choose a direction")
 }
 do {
+  func historyRows(_ values: [Int]) -> [PageRow] {
+    values.map { PageRow(element: AXUIElementCreateApplication(pid_t(1000 + $0)), timestamp: String(format: "1700000000.%06d", $0)) }
+  }
+  func historyTS(_ value: Int) -> String { historyRows([value])[0].timestamp }
+  var clock = Date(timeIntervalSince1970: 0)
+  var reads = 0
+  var actions: [(String, Int)] = []
+  var current = historyRows([4,5,6])
+  let recovered = try recoverHistoryBoundary(historyTS(2), deadline: clock.addingTimeInterval(10), now: {clock}, read: {
+    reads += 1
+    return current
+  }, scroll: { rows, direction, attempt in
+    actions.append((direction, attempt))
+    current = historyRows([1,2,3,4])
+    return .posted
+  }, wait: {clock = clock.addingTimeInterval(0.1)})
+  check(recovered.rows.map { $0.timestamp }.contains(historyTS(2)) && recovered.scrolls == 1, "an offscreen main or thread cursor is recovered in its verified list")
+  check(actions.count == 1 && actions[0].0 == "older" && actions[0].1 == 0, "cursor recovery chooses the observed directional edge once")
+  check(reads >= 3, "recovery verifies two matching post-scroll observations")
+
+  actions = []; reads = 0; current = historyRows([1,2,3])
+  let overshoot = try recoverHistoryBoundary(historyTS(5), deadline: clock.addingTimeInterval(10), now: {clock}, read: {
+    reads += 1; return current
+  }, scroll: { rows, direction, attempt in
+    actions.append((direction, attempt))
+    current = actions.count == 1 ? historyRows([6,7,8]) : historyRows([3,4,5,6])
+    return .posted
+  }, wait: {clock = clock.addingTimeInterval(0.1)})
+  check(overshoot.rows.map { $0.timestamp }.contains(historyTS(5)) && overshoot.scrolls == 2, "an overshot edge is reacquired before any page is accepted")
+  check(actions.map { $0.0 } == ["newer", "older"], "overshoot recovery recalculates direction from fresh verified rows")
+
+  actions = []; current = historyRows([5,6])
+  let stale = try recoverHistoryBoundary(historyTS(3), deadline: clock.addingTimeInterval(10), now: {clock}, read: {current}, scroll: { rows, direction, attempt in
+    actions.append((direction, attempt))
+    if actions.count == 1 {current = historyRows([1,2]); return .stale}
+    current = historyRows([2,3,4]); return .posted
+  }, wait: {clock = clock.addingTimeInterval(0.1)})
+  check(stale.scrolls == 1 && actions.map { $0.0 } == ["older", "newer"], "changed pre-input rows are replanned without posting stale input")
+}
+do {
   let header = ["c-button-unstyled","c-icon_button","p-flexpane_header__control"]
   check(threadCloseButtonMatches("AXButton","Close",header,true), "the enabled header Close button closes the thread pane")
   check(!threadCloseButtonMatches("AXButton","Close",header,false), "a disabled Close button is refused")
@@ -5604,7 +5644,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6406 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6412 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });
