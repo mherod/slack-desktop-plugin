@@ -12,6 +12,7 @@ import {
   nativeCompileCommand,
   buildNativeBundle,
 } from './slack-native-build.mjs';
+import { createProcessRunner } from './slack-process.mjs';
 
 const directories = new Set();
 afterEach(async () => {
@@ -82,7 +83,7 @@ test.each([SLACK_NATIVE_BUNDLE, PUBLISHER_NATIVE_BUNDLE])(
     const bundle = await f.capture(descriptor);
     const binary = await buildNativeBundle(bundle, f.cache, f);
     expect(await readFile(binary, 'utf8')).toBe('signed');
-    expect(f.calls.map(({ timeout }) => timeout)).toEqual([60000, 10000]);
+    expect(f.calls.map(({ timeout }) => timeout)).toEqual([180000, 10000]);
     const inputs = f.calls[0].command.filter((argument) => argument.endsWith('.swift'));
     expect(inputs.map((input) => path.basename(input))).toEqual(
       descriptor.sources.map(({ snapshot }) => snapshot)
@@ -291,6 +292,27 @@ test('pre-cancelled capture and cold build start no work', async () => {
   await expect(buildNativeBundle(bundle, f.cache, f)).rejects.toThrow('cancelled');
   expect(f.calls).toHaveLength(0);
   expect(await Bun.file(path.join(f.cache, bundle.hash, 'slack')).exists()).toBe(false);
+});
+
+test.each(['compile', 'sign'])('%s timeout cleans up without publishing', async (stopAt) => {
+  const f = await fixture();
+  const bundle = await f.capture();
+  const run = createProcessRunner({
+    signal: new AbortController().signal,
+    checkCancelled: f.checkCancelled,
+  });
+  await expect(
+    buildNativeBundle(bundle, f.cache, {
+      checkCancelled: f.checkCancelled,
+      run: async (command, timeout) => {
+        await f.run(command, timeout);
+        if ((command[0] === '/usr/bin/xcrun' ? 'compile' : 'sign') === stopAt)
+          await run([process.execPath, '-e', 'setInterval(() => {}, 1000)'], 50);
+      },
+    })
+  ).rejects.toMatchObject({ exitCode: 124, timeoutMs: 50 });
+  expect(await readdir(path.join(f.cache, bundle.hash))).toEqual([]);
+  expect(f.calls).toHaveLength(stopAt === 'compile' ? 1 : 2);
 });
 
 test('a warm cache does not bypass cancellation', async () => {

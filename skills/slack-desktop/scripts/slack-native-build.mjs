@@ -11,7 +11,7 @@ function descriptor(value) {
     ...value,
     sources: Object.freeze(value.sources.map((source) => Object.freeze({ ...source }))),
     compilerArgs: Object.freeze([...value.compilerArgs]),
-    compileTimeout: 60000,
+    compileTimeout: 180000,
     signTimeout: 10000,
   });
 }

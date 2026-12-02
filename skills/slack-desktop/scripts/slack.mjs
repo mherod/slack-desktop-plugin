@@ -40,6 +40,7 @@ import { compactMembersClose, stoppedMembersClose } from './slack-members-close.
 import { compactMembers } from './slack-members.mjs';
 import { compactDirectory, directoryOperations } from './slack-directory.mjs';
 import { validateWorkspaceScope, applyWorkspaceScope } from './slack-workspace-scope.mjs';
+import { createProcessRunner } from './slack-process.mjs';
 import {
   SLACK_NATIVE_BUNDLE,
   PUBLISHER_NATIVE_BUNDLE,
@@ -163,30 +164,7 @@ function renderScopedOutput(compact, selectedFormat = 'text', receipt = undefine
   return formatOutput(compact, selectedFormat, receipt);
 }
 
-async function run(command, timeout, capture = false, onSpawn) {
-  checkCancelled();
-  const child = Bun.spawn(command, {
-    stdout: capture ? 'pipe' : 'inherit',
-    stderr: 'inherit',
-    stdin: 'ignore',
-  });
-  onSpawn?.();
-  const output = capture ? new Response(child.stdout).text() : Promise.resolve('');
-  const terminate = () => child.kill('SIGTERM');
-  cancellation.signal.addEventListener('abort', terminate, { once: true });
-  const timer = setTimeout(terminate, timeout);
-  try {
-    const code = await child.exited,
-      text = await output;
-    checkCancelled();
-    if (!capture && code !== 0)
-      throw Object.assign(new Error(`Build step exited ${code}`), { exitCode: code });
-    return { code, text };
-  } finally {
-    clearTimeout(timer);
-    cancellation.signal.removeEventListener('abort', terminate);
-  }
-}
+const run = createProcessRunner({ signal: cancellation.signal, checkCancelled });
 
 try {
   let args,
