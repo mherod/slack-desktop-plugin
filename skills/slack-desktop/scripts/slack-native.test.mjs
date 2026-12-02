@@ -3014,6 +3014,42 @@ for id: String? in [nil,"CDEMO1","GDEMO1","D","DDEMO1\n"] {
 for caption in ["Thread with alex.example (channel, 2 replies)","Thread with alex.example (private channel, 2 replies)","Thread with alex.example (group direct message, 2 replies)","Thread with alex.example (private direct message, 2 replies)","Thread with alex.example","Thread with  (direct message, 2 replies)"] {
   check(!threadListCaptionMatchesHeader(caption,"DDEMO1"), "Thread with retains the exact individual-DM type and nonempty name")
 }
+let appThreadHeader: [[String: Any]] = [
+  ["index":0,"parent":-1,"role":"AXGroup","classes":["p-view_contents","p-view_contents--secondary"]],
+  ["index":1,"parent":0,"role":"AXToolbar","classes":["p-flexpane_header"]],
+  ["index":2,"parent":1,"role":"AXButton","classes":["c-icon_button"],"label":"Edit thread name"],
+  ["index":3,"parent":1,"role":"AXButton","classes":["p-flexpane_header__control"],"label":"Close"],
+  ["index":4,"parent":0,"role":"AXGroup","classes":["p-flexpane__body","p-threads_flexpane_container"]],
+  ["index":5,"parent":4,"role":"AXGroup","classes":["p-threads_flexpane","p-threads_flexpane__with_ai_apps"]],
+  ["index":6,"parent":5,"role":"AXList","classes":["c-virtual_list__scroll_container"]]
+]
+func appThreadShape(_ rows: [[String: Any]]) -> Bool {
+  appDMThreadHeaderMatches(rows, paneIndex:5, listIndex:6)
+}
+check(appThreadShape(appThreadHeader), "observed editable app-thread header permits independent root-link verification")
+for index in 0...6 {
+  var rows = appThreadHeader; rows[index]["role"] = "AXUnknown"
+  check(!appThreadShape(rows), "each app-thread structural role is required")
+  check(!appThreadShape(appThreadHeader.filter { $0["index"] as? Int != index }), "missing app-thread structure cannot authorize header fallback")
+  for name in appThreadHeader[index]["classes"] as! [String] {
+    rows = appThreadHeader; rows[index]["classes"] = (rows[index]["classes"] as! [String]).filter { $0 != name }
+    check(!appThreadShape(rows), "each observed app-thread marker is required")
+  }
+}
+for index in 1...6 {
+  var rows = appThreadHeader; rows[index]["parent"] = 99
+  check(!appThreadShape(rows), "app-thread controls, body, pane and list retain direct ownership")
+}
+for index in [2,3] {
+  var rows = appThreadHeader; rows[index]["label"] = "Other control"
+  check(!appThreadShape(rows), "app-thread controls require their exact purpose")
+}
+for index in [1,2,3,4] {
+  var rows = appThreadHeader; var duplicate = rows[index]; duplicate["index"] = 7; rows.append(duplicate)
+  check(!appThreadShape(rows), "duplicate app-thread toolbar, body or controls are ambiguous")
+}
+check(!appDMThreadHeaderMatches(appThreadHeader,paneIndex:99,listIndex:6), "app-thread pane must be the retained pane")
+check(!appDMThreadHeaderMatches(appThreadHeader,paneIndex:5,listIndex:99), "app-thread list must be the retained list")
 check(threadReplyControlMatches("AXButton", ["c-message__reply_count"], "2 replies"), "the conversation reply-count button opens a thread")
 check(threadReplyControlMatches("AXButton", ["c-button-unstyled", "c-search_message__count_pill"], "11 replies - Last reply 1 day ago") && threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "1 reply - Last reply 16 days ago"), "a search result's reply-count pill opens a thread")
 check(!threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "3 files") && !threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "replies"), "a search pill without a reply count is not a thread opener")
@@ -5552,7 +5588,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6360 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6399 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

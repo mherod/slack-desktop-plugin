@@ -2452,13 +2452,49 @@ func threadListCaptionMatchesHeader(_ caption: String, _ headerConversationId: S
     of: #"^Thread with .+ \(direct message(?:,|\))"#, options: .regularExpression)
     != nil
 }
+// App threads replace the conversation permalink with an editable title. This
+// shape permits root-link verification below; it is never destination evidence.
+func appDMThreadHeaderMatches(_ rows: [[String: Any]], paneIndex: Int, listIndex: Int) -> Bool {
+  func has(_ row: [String: Any], _ name: String) -> Bool {
+    (row["classes"] as? [String] ?? []).contains(name)
+  }
+  func children(_ index: Int) -> [[String: Any]] { rows.filter { $0["parent"] as? Int == index } }
+  func one(_ rows: [[String: Any]], _ role: String, _ name: String) -> [String: Any]? {
+    let matches = rows.filter { $0["role"] as? String == role && has($0, name) }
+    return matches.count == 1 ? matches[0] : nil
+  }
+  guard let scope = rows.first, scope["index"] as? Int == 0,
+    scope["role"] as? String == "AXGroup", has(scope, "p-view_contents"),
+    has(scope, "p-view_contents--secondary"),
+    let pane = rows.first(where: { $0["index"] as? Int == paneIndex }),
+    pane["role"] as? String == "AXGroup", has(pane, "p-threads_flexpane"),
+    has(pane, "p-threads_flexpane__with_ai_apps"),
+    let list = rows.first(where: { $0["index"] as? Int == listIndex }),
+    list["role"] as? String == "AXList", has(list, "c-virtual_list__scroll_container"),
+    list["parent"] as? Int == paneIndex,
+    let toolbar = one(children(0), "AXToolbar", "p-flexpane_header"),
+    let toolbarIndex = toolbar["index"] as? Int,
+    let body = one(children(0), "AXGroup", "p-threads_flexpane_container"),
+    has(body, "p-flexpane__body"), let bodyIndex = body["index"] as? Int,
+    pane["parent"] as? Int == bodyIndex
+  else { return false }
+  let controls = children(toolbarIndex)
+  return controls.filter {
+    $0["role"] as? String == "AXButton" && has($0, "c-icon_button")
+      && $0["label"] as? String == "Edit thread name"
+  }.count == 1 && controls.filter {
+    $0["role"] as? String == "AXButton" && has($0, "p-flexpane_header__control")
+      && $0["label"] as? String == "Close"
+  }.count == 1
+}
 func threadView(_ root: AXUIElement) throws -> ThreadView? {
   let panes = try tree(root).filter { classes($0.element).contains("p-threads_flexpane") }
   try require(panes.count <= 1, "Multiple thread panes exposed; cannot choose a thread")
   guard let pane = panes.first?.element,
     let scope = ancestor(pane, matching: { classes($0).contains("p-view_contents") })
   else { return nil }
-  let headers = try tree(scope).filter {
+  let scopeNodes = try tree(scope)
+  let headers = scopeNodes.filter {
     role($0.element) == "AXLink"
       && classes($0.element).contains("p-threads_flexpane__header_permalink")
   }
@@ -2468,10 +2504,26 @@ func threadView(_ root: AXUIElement) throws -> ThreadView? {
   }
   try require(headers.count <= 1 && lists.count <= 1, "Thread header or message list is ambiguous")
   guard lists.count == 1 else { return nil }
-  if label(lists[0].element).hasPrefix("Thread with ") {
-    let headerConversationId = headers.first.flatMap { messageLink($0.element)?.conversationId }
+  let listCaption = label(lists[0].element)
+  if listCaption.hasPrefix("Thread with ") && headers.isEmpty {
+    let toolbarIndexes = Set(scopeNodes.enumerated().filter {
+      role($0.element.element) == "AXToolbar"
+        && classes($0.element.element).contains("p-flexpane_header")
+    }.map { $0.offset })
+    let shape: [[String: Any]] = scopeNodes.enumerated().map { index, node in
+      let name = toolbarIndexes.contains(node.parent)
+        ? liveAttrs(node.element, [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute])
+          .compactMap { $0 as? String }.first { !$0.isEmpty } ?? "" : ""
+      return [
+        "index": index, "parent": node.parent, "role": role(node.element),
+        "classes": classes(node.element),
+        "label": name,
+      ]
+    }
+    let paneIndex = scopeNodes.firstIndex { CFEqual($0.element, pane) } ?? -1
+    let listIndex = scopeNodes.firstIndex { CFEqual($0.element, lists[0].element) } ?? -1
     try require(
-      threadListCaptionMatchesHeader(label(lists[0].element), headerConversationId),
+      appDMThreadHeaderMatches(shape, paneIndex: paneIndex, listIndex: listIndex),
       "Individual DM thread caption requires its verified direct-message header")
   }
   let rows = attr(lists[0].element, kAXChildrenAttribute) as? [AXUIElement] ?? []
@@ -2483,8 +2535,8 @@ func threadView(_ root: AXUIElement) throws -> ThreadView? {
     }
     header = link
   } else {
-    // Channel side panes omit the header link. Determine the root from message
-    // links, then retain a real root permalink from the thread or main history.
+    // Channel and verified app-DM side panes can omit the header link. Determine
+    // the root from message links, retaining a real root permalink as evidence.
     let links = try tree(lists[0].element)
       .filter { classes($0.element).contains("c-timestamp") }
       .compactMap { messageLink($0.element) }
@@ -2550,6 +2602,9 @@ func threadView(_ root: AXUIElement) throws -> ThreadView? {
     guard let observedRoot else { return nil }
     header = observedRoot
   }
+  try require(
+    threadListCaptionMatchesHeader(listCaption, header.conversationId),
+    "Individual DM thread caption requires its verified direct-message header")
   try require(
     header.threadTS == nil || header.threadTS == header.messageTS,
     "Thread header has conflicting root identity")

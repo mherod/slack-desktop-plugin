@@ -195,6 +195,8 @@ function threadFixture({ count = 2, replyCount = 2, kind = 'channel' } = {}) {
   return {
     ...f,
     view,
+    toolbar,
+    threadBody: body,
     threadPane: pane,
     threadList: list,
     header,
@@ -216,6 +218,22 @@ function removeCapturedSubtree(fixture, index) {
   fixture.receipt.content.nodes = fixture.receipt.content.nodes.filter(
     (node) => !removed.has(node.index)
   );
+}
+
+function appDMThreadFixture(options = {}) {
+  const f = threadFixture({ ...options, kind: 'dm' });
+  // The app thread has an editable title instead of a conversation permalink.
+  // Keep the absent node in the fixture builder so later node indexes stay unique.
+  f.nodes[f.header].role = 'AXStaticText';
+  f.nodes[f.header].classes = [];
+  f.nodes[f.header].label = 'Thread';
+  delete f.nodes[f.header].url;
+  f.nodes[f.view].classes.push('p-view_contents--secondary');
+  f.nodes[f.threadBody].classes.push('p-flexpane__body');
+  f.nodes[f.threadPane].classes.push('p-threads_flexpane__with_ai_apps');
+  const editTitle = f.add(f.toolbar, 'AXButton', ['c-icon_button'], 'Edit thread name');
+  const close = f.add(f.toolbar, 'AXButton', ['p-flexpane_header__control'], 'Close');
+  return { ...f, editTitle, close };
 }
 
 describe('read-media source observations', () => {
@@ -301,6 +319,122 @@ describe('read-media source observations', () => {
 });
 
 describe('structured Slack threads', () => {
+  test('reads the headerless app-DM layout through its observed root permalink', () => {
+    const f = appDMThreadFixture();
+    const result = f.read();
+    expect(result.conversation).toMatchObject({ id: 'DDEMO1', kind: 'dm' });
+    expect(result.thread.root.text).toBe('Root message');
+    expect(result.thread.replies).toHaveLength(2);
+    expect(result.thread.displayedReplyCount).toBe(2);
+    expect(JSON.stringify(result)).not.toContain('Private thread draft');
+    f.receipt.target.requestedMessageTS = '1700000002.000001';
+    f.receipt.target.requestedURL = f.nodes[f.replies[1].time].url;
+    expect(f.read().thread.requestedMessageTS).toBe('1700000002.000001');
+  });
+
+  test('app-DM header fallback retains exact structural ownership and control identity', () => {
+    for (const key of ['view', 'toolbar', 'threadBody', 'threadPane', 'threadList', 'editTitle', 'close']) {
+      for (const field of ['role', 'classes', 'parent']) {
+        if (key === 'view' && field === 'parent') continue;
+        const f = appDMThreadFixture();
+        f.nodes[f[key]][field] = field === 'classes' ? [] : field === 'parent' ? f.root : 'AXUnknown';
+        expect(() => f.read(), `${key}.${field}`).toThrow();
+      }
+      const baseline = appDMThreadFixture();
+      for (const className of baseline.nodes[baseline[key]].classes) {
+        const f = appDMThreadFixture();
+        f.nodes[f[key]].classes = f.nodes[f[key]].classes.filter((name) => name !== className);
+        expect(() => f.read(), `${key}.${className}`).toThrow();
+      }
+    }
+    for (const key of ['editTitle', 'close']) {
+      const missing = appDMThreadFixture();
+      removeCapturedSubtree(missing, missing[key]);
+      expect(() => missing.read()).toThrow('Individual DM thread caption');
+      const renamed = appDMThreadFixture();
+      renamed.nodes[renamed[key]].label += ' extra';
+      expect(() => renamed.read()).toThrow('Individual DM thread caption');
+      const duplicate = appDMThreadFixture();
+      const node = duplicate.nodes[duplicate[key]];
+      duplicate.add(node.parent, node.role, node.classes, node.label);
+      expect(() => duplicate.read()).toThrow('Individual DM thread caption');
+    }
+    for (const key of ['toolbar', 'threadBody']) {
+      const f = appDMThreadFixture();
+      const node = f.nodes[f[key]];
+      f.add(node.parent, node.role, node.classes, node.label);
+      expect(() => f.read()).toThrow('Individual DM thread caption');
+    }
+    const wrappedList = appDMThreadFixture();
+    const wrapper = wrappedList.add(wrappedList.threadPane, 'AXGroup', ['c-scrollbar__hider']);
+    wrappedList.nodes[wrappedList.threadList].parent = wrapper;
+    expect(() => wrappedList.read()).toThrow('Individual DM thread caption');
+    const misplacedPane = appDMThreadFixture();
+    misplacedPane.nodes[misplacedPane.threadPane].parent = misplacedPane.view;
+    expect(() => misplacedPane.read()).toThrow('Individual DM thread caption');
+  });
+
+  test('app-DM layout cannot replace root, workspace, conversation or reply proof', () => {
+    const mutations = [
+      (f) => {
+        f.nodes[f.rootMessage.time].url = f.permalink('1700000099.000001');
+      },
+      (f) => {
+        f.nodes[f.rootMessage.time].url = f.permalink(f.rootTS).replace('demo.slack.com', 'other.slack.com');
+      },
+      (f) => {
+        f.nodes[f.rootMessage.time].url = f.permalink(f.rootTS).replace('DDEMO1', 'DOTHER');
+      },
+      (f) => {
+        f.nodes[f.replies[0].time].url = f.nodes[f.replies[0].time].url.replace(f.rootTS, '1700000099.000001');
+      },
+      (f) => {
+        f.nodes[f.threadList].label = 'Thread with example.app (group direct message, 2 replies)';
+      },
+      (f) => {
+        f.nodes[f.threadList].label = 'Thread with example.app (channel, 2 replies)';
+      },
+      (f) => {
+        f.add(f.toolbar, 'AXLink', ['p-threads_flexpane__header_permalink'], 'Other', {
+          url: f.permalink('1700000099.000001'),
+        });
+      },
+      (f) => {
+        removeCapturedSubtree(f, f.rootMessage.item);
+        removeCapturedSubtree(f, f.pane);
+      },
+    ];
+    for (const mutate of mutations) {
+      const f = appDMThreadFixture();
+      mutate(f);
+      expect(() => f.read()).toThrow();
+    }
+    for (const id of ['CDEMO1', 'GDEMO1']) {
+      const f = appDMThreadFixture();
+      for (const node of f.nodes) {
+        node.id = node.id.replaceAll('DDEMO1', id);
+        if (node.url) node.url = node.url.replaceAll('DDEMO1', id);
+      }
+      f.receipt.after.url = f.receipt.after.url.replaceAll('DDEMO1', id);
+      f.receipt.target.conversationId = id;
+      f.receipt.target.url = f.receipt.after.url;
+      f.receipt.target.requestedURL = f.receipt.target.requestedURL.replaceAll('DDEMO1', id);
+      expect(() => f.read()).toThrow('Individual DM thread caption');
+    }
+    const channel = threadFixture();
+    channel.nodes[channel.threadList].label = 'Thread with example.app (direct message, 2 replies)';
+    channel.nodes[channel.threadPane].classes.push('p-threads_flexpane__with_ai_apps');
+    expect(() => channel.read()).toThrow('Individual DM thread caption');
+  });
+
+  test('app-DM thread can retain a virtualized root only through the verified main history', () => {
+    const f = appDMThreadFixture();
+    removeCapturedSubtree(f, f.rootMessage.item);
+    expect(f.read().thread.replies).toHaveLength(2);
+    f.nodes[f.replies[0].time].url = f.permalink('1700000001.000001');
+    expect(() => f.read()).toThrow('explicit permalink root proof');
+  });
+
   test('reads the observed individual-DM Thread with caption through its verified header', () => {
     const f = threadFixture({ kind: 'dm' });
     const result = f.read();

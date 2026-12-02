@@ -1435,6 +1435,40 @@ function threadRowIdentity(node) {
   return node.id?.match(/^([CDG][A-Z0-9]+)-(\d{10}\.\d{6})-thread-list-Thread_(\d{10}\.\d{6})$/);
 }
 
+function appDMThreadHeaderMatches(tree, scope, pane, list) {
+  const one = (nodes, role, className) => {
+    const matches = nodes.filter((node) => node.role === role && hasClass(node, className));
+    return matches.length === 1 ? matches[0] : null;
+  };
+  if (
+    scope.role !== 'AXGroup' ||
+    !hasClass(scope, 'p-view_contents--secondary') ||
+    pane.role !== 'AXGroup' ||
+    !hasClass(pane, 'p-threads_flexpane__with_ai_apps') ||
+    list.parent !== pane.index
+  )
+    return false;
+  const toolbar = one(tree.children(scope), 'AXToolbar', 'p-flexpane_header');
+  const body = one(tree.children(scope), 'AXGroup', 'p-threads_flexpane_container');
+  if (!toolbar || !body || !hasClass(body, 'p-flexpane__body') || pane.parent !== body.index)
+    return false;
+  const controls = tree.children(toolbar);
+  return (
+    controls.filter(
+      (node) =>
+        node.role === 'AXButton' &&
+        hasClass(node, 'c-icon_button') &&
+        text(node) === 'Edit thread name'
+    ).length === 1 &&
+    controls.filter(
+      (node) =>
+        node.role === 'AXButton' &&
+        hasClass(node, 'p-flexpane_header__control') &&
+        text(node) === 'Close'
+    ).length === 1
+  );
+}
+
 function threadMessages(tree, target, query) {
   requireState(
     target?.kind === 'thread' &&
@@ -1498,7 +1532,7 @@ function threadMessages(tree, target, query) {
   const listLabel = text(list);
   requireState(
     !listLabel.startsWith('Thread with ') ||
-      (headers.length === 1 &&
+      ((headers.length === 1 || appDMThreadHeaderMatches(tree, scope, pane, list)) &&
         requested.conversationId.match(/^D[A-Z0-9]+$/)?.[0] === requested.conversationId &&
         /^Thread with .+ \(direct message(?:,|\))/.test(listLabel)),
     'Individual DM thread caption requires its verified direct-message header'
