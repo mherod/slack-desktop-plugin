@@ -1775,6 +1775,11 @@ func searchOrNavigate(
 }
 // MARK: Directory listing (browse-channels / browse-people)
 
+func directoryLinkMatches(_ nodeRole: String, _ names: [String], _ actions: [String]) -> Bool {
+  names.contains("p-channel_sidebar__link--page")
+    && (actions.contains(kAXPressAction)
+      || (nodeRole == "AXGroup" && names.contains("p-channel_sidebar__link")))
+}
 func directoryViewMatches(_ nodeRole: String, _ name: String, _ names: [String]) -> Bool {
   nodeRole == "AXGroup" && names.contains("p-view_contents--primary")
     && ["Unified directory", "Unified Directory"].contains(name)
@@ -1898,12 +1903,14 @@ func browseDirectory(
     if try directoryView() == nil {
       let rows = try tree(workspace.root()).filter {
         role($0.element) == "AXRow" && string($0.element, "AXDOMIdentifier") == "unified_directory"
+          && ancestor($0.element, matching: {
+            role($0) == "AXOutline" && label($0) == "Channels and direct messages"
+          }) != nil
       }
       try require(rows.count == 1, "Directories entry is unavailable in the sidebar")
-      // The row itself only selects; its page link opens the directory.
-      let links = accessibilityChildren(rows[0].element).filter {
-        classes($0).contains("p-channel_sidebar__link--page")
-          && actions($0).contains(kAXPressAction)
+      let row = rows[0].element
+      let links = accessibilityChildren(row).filter {
+        directoryLinkMatches(role($0), classes($0), actions($0))
       }
       try require(links.count == 1, "Directories link is unavailable or ambiguous")
       let window = try windowId(workspace.window, workspace.pid)
@@ -1914,7 +1921,9 @@ func browseDirectory(
         noModal: { try requireNoModal(workspace.window) },
         input: {
           opened = true
-          try press(links[0])
+          _ = try activate(
+            links[0], focusTarget: row, workspace, window: window, what: "Directories"
+          ) { try directoryView() != nil }
         })
     }
     var view: AXUIElement?
@@ -1941,7 +1950,18 @@ func browseDirectory(
       }?.element
     }
     if try panel() == nil {
-      try press(tabs[0].element)
+      let tabControl = tabs[0].element
+      let window = try windowId(workspace.window, workspace.pid)
+      try sampleDesktop("before-directory-tab")
+      _ = try finalWindowInput(
+        window, currentWindow: { try windowId(workspace.window, workspace.pid) },
+        noModal: { try requireNoModal(workspace.window) }
+      ) {
+        try activate(tabControl, workspace, window: window, what: "Directory \(panelLabel) tab") {
+          if try panel() != nil { return true }
+          return liveAttr(tabControl, kAXSelectedAttribute) as? Bool == true
+        }
+      }
     }
     var active: AXUIElement?
     let tabDeadline = Date().addingTimeInterval(6)
@@ -5847,30 +5867,32 @@ func downloadWorkspaceCheckpointRequest(_ data: Data) throws {
         "Scoped download requires one workspace checkpoint before completion; do not replay input")
   }
 }
-func downloadInputLine(_ deadline: Date, duringWait: () throws -> Void) throws -> Data {
+func downloadInputLine(
+  _ deadline: Date, subject: String = "Download", duringWait: () throws -> Void
+) throws -> Data {
   var data = Data()
   var nextSample = Date.distantPast
   while Date() < deadline {
     axPause(until: Date().addingTimeInterval(0.01))
     try require(
-      !interrupted, "Download operation interrupted; inspect state before another command")
+      !interrupted, "\(subject) operation interrupted; inspect state before another command")
     if Date() >= nextSample {
       try duringWait()
       nextSample = Date().addingTimeInterval(0.4)
     }
     var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
     let ready = poll(&descriptor, 1, 100)
-    try require(ready >= 0 || errno == EINTR, "Download protocol input failed")
+    try require(ready >= 0 || errno == EINTR, "\(subject) protocol input failed")
     if ready <= 0 { continue }
     var byte: UInt8 = 0
     let count = read(STDIN_FILENO, &byte, 1)
     try require(
-      count > 0, "Download protocol closed before completion; inspect state before another command")
+      count > 0, "\(subject) protocol closed before completion; inspect state before another command")
     if byte == 10 { return data }
     data.append(byte)
-    try require(data.count <= 4096, "Download protocol message exceeds bounds")
+    try require(data.count <= 4096, "\(subject) protocol message exceeds bounds")
   }
-  throw Failure(description: "Download protocol timed out; do not replay uncertain input")
+  throw Failure(description: "\(subject) protocol timed out; do not replay uncertain input")
 }
 func verifyDownloadPlayback(_ selected: DownloadCandidate) throws -> [[String: Any]] {
   let playback = try transcriptPlayback(selected.media)
@@ -10957,7 +10979,7 @@ func searchScopeOwnerMatches(
   }
   return ownerClasses.contains("c-scrollbar__hider")
 }
-func searchPage(_ root: AXUIElement, _ query: String) throws -> SearchPage {
+func searchPage(_ root: AXUIElement, _ expectedQuery: String? = nil) throws -> SearchPage {
   let nodes = try tree(root)
   try require(try queryFields(root).isEmpty, "Search picker appeared during result paging")
   guard let url = attr(root, kAXURLAttribute) as? URL,
@@ -10966,10 +10988,10 @@ func searchPage(_ root: AXUIElement, _ query: String) throws -> SearchPage {
   let queries = nodes.filter {
     role($0.element) == "AXButton" && label($0.element).hasPrefix("Search: ")
   }
+  try require(queries.count == 1, "Search query changed during result paging")
+  let query = expectedQuery ?? String(label(queries[0].element).dropFirst("Search: ".count))
   try require(
-    queries.count == 1
-      && canonicalChannelSearch(label(queries[0].element))
-        == "Search: \(canonicalChannelSearch(query))",
+    canonicalChannelSearch(label(queries[0].element)) == "Search: \(canonicalChannelSearch(query))",
     "Search query changed during result paging")
   let filters = nodes.filter { string($0.element, "AXDOMIdentifier") == "filters-container" }
   try require(filters.count == 1, "Search filter scope is unavailable or ambiguous")
@@ -11285,6 +11307,82 @@ func advanceSearchPage(_ previous: SearchPage, _ workspace: Workspace, inputDead
   try moveSearchPage(previous, workspace, forward: true, inputDeadline: inputDeadline)
 }
 
+func mediaSearchDestination(_ token: String, from: Int, count: Int) -> (Int, String)? {
+  let fields = token.split(separator: ":", maxSplits: 1)
+  guard fields.count == 2, let page = Int(fields[0]), String(page) == fields[0],
+    page > 0, page <= count, from > 0, from <= count, from != page,
+    abs(page - from) <= 9
+  else { return nil }
+  let messageRef = String(fields[1])
+  guard validMediaReference(messageRef + "/m1") && !messageRef.hasPrefix("F") else { return nil }
+  return (page, messageRef)
+}
+
+func inspectMedia(_ requested: String, _ workspace: Workspace, recoverSearch: Bool) throws {
+  func observations(_ expected: SearchPage? = nil) throws -> [[String: Any]] {
+    try ["media-first-capture", "media-final-capture"].map { checkpoint in
+      var observation = try mediaObservation(workspace)
+      if let expected {
+        try require(observation["threadTarget"] == nil, "A thread opened during media search")
+        let page = try searchPage(workspace.root(), expected.query)
+        try require(page.sameContent(expected), "Search page changed during media capture")
+        observation["searchPagination"] = page.receipt(0)
+      }
+      try sampleDesktop(checkpoint)
+      return observation
+    }
+  }
+  let base: [String: Any] = [
+    "operation": "read-media", "requested": requested, "pid": workspace.pid,
+  ]
+  func finish(_ captured: [[String: Any]], selected: Bool = false) throws {
+    var receipt = base
+    if selected { receipt["phase"] = "result" }
+    if !captured.isEmpty { receipt["observations"] = captured }
+    receipt["desktop"] = [
+      "samples": desktopSamples, "scope": "bounded desktop samples, not continuous proof",
+    ]
+    receipt["verification"] = "Two stable captures; the wrapper verifies the attachment binding"
+    try emit(receipt)
+  }
+  let root = try workspace.root()
+  guard recoverSearch, (attr(root, kAXURLAttribute) as? URL)?.lastPathComponent == "search",
+    try threadView(root) == nil, let start = try? searchPage(root),
+    let startPage = start.page, let pageCount = start.pageCount
+  else {
+    try finish(observations())
+    return
+  }
+  let captured = try observations(start)
+  var preflight = base
+  preflight["phase"] = "select"
+  preflight["observations"] = captured
+  try emit(preflight)
+  fflush(stdout)
+  let request = try downloadInputLine(Date().addingTimeInterval(20), subject: "Media search") {
+    try sampleDesktop("wait-media-search-selection")
+  }
+  guard let payload = try JSONSerialization.jsonObject(with: request) as? [String: Any],
+    payload.count == 1, let token = payload["token"] as? String
+  else { throw Failure(description: "Media search selection was cancelled; no page input sent") }
+  if token == "current" {
+    try finish([], selected: true)
+    return
+  }
+  guard let (destination, messageRef) = mediaSearchDestination(token, from: startPage, count: pageCount)
+  else { throw Failure(description: "Media search destination is invalid; no page input sent") }
+  let deadline = Date().addingTimeInterval(45)
+  var page = start
+  for _ in 0..<abs(destination - startPage) {
+    try require(try threadView(workspace.root()) == nil, "Close the thread before recovering search media")
+    page = try moveSearchPage(page, workspace, forward: destination > startPage, inputDeadline: deadline)
+  }
+  try require(
+    page.page == destination && page.resultKeys.contains { $0.hasSuffix(":\(messageRef)") },
+    "The remembered message was not found on its search page; run a fresh search")
+  try finish(observations(page), selected: true)
+}
+
 func retryDMHubLoading<T>(_ deadline: Date, _ capture: () throws -> T, wait: () throws -> Void)
   throws -> T
 {
@@ -11347,6 +11445,7 @@ struct NativeRequest {
   var dmSearch: String?
   var allowClipboard = false
   var requestedThread: MessageLink?
+  var recoverMediaSearch = false
   var requestedGroup: String?
   var requestedGroupName: String?
   var composeLink: MessageLink?
@@ -11354,6 +11453,12 @@ struct NativeRequest {
 func parseNativeRequest(_ input: [String]) throws -> NativeRequest {
   var request = NativeRequest()
   var arguments = input
+  if arguments.first == "read-media" && arguments.count == 3
+    && arguments.last == "--recover-search-media"
+  {
+    request.recoverMediaSearch = true
+    arguments.removeLast()
+  }
   request.uiOptions =
     arguments.first == "inspect" && arguments.count > 1
     ? try UIOptions(Array(arguments.dropFirst())) : nil
@@ -11499,7 +11604,7 @@ do {
       "workspaces | current-workspace | switch-workspace TARGET: list observed signed-in workspace domains, inspect the current client context, or switch once to an exact observed name/domain. No pagination or clipboard flags. Only switch-workspace accepts explicit foreground mode; background remains default."
     )
     print(
-      "slack.swift inspect [--ui [--filter=TEXT] [--limit=1..500] [--depth=0..40] [--prepare]] | channels | dms [--search=TEXT --allow-clipboard] | read-channel NAME | read-dm NAME_OR_@HANDLE_OR_GROUP:ID_OR_GROUP-NAME:NAME [--allow-clipboard] | read-thread REF_OR_PERMALINK | read-media REF | read-transcript REF | save-media REF | search QUERY | channel NAME | send #CHANNEL|NAME|@HANDLE|group:ID|thread:REF --text=TEXT [--allow-clipboard] | edit REF --text=TEXT | delete REF --confirm-delete | permissions [--request]\nchannels lists exposed sidebar channels; dms lists the current DMs view and preserves its filters; read commands return currently loaded messages, not full history. Duplicate DM names require an exact @handle; group DMs use the group:ID reference emitted by dms. Channels, dms, conversation/thread reads, search and read-transcript accept --pages=1..10; transcript paging uses only scoped AXScrollToVisible and never presses timestamp/text buttons; read-media inspects currently exposed attachment metadata without input and accepts no paging flags; only conversation/thread reads accept --before=REF or --after=REF.\npermissions checks process trust and bounded real Slack AX role/children reads without input, scoped to the current execution context. Verify approved host execution before treating denied access as missing macOS setup. ready also requires post-event access; readable AX without it is inspection-only (exit 0). Missing trust or AX API disabled exits 3; missing/ambiguous Slack or other failed AX probes report unavailable and exit 1. --request explicitly requests the permission prompt/settings for missing trust or an API-disabled probe; it never grants access or resumes a command.\nsave-media requests one verified Download control after wrapper authorization and monitors background state until wrapper completion; it never opens the saved file.\nCommands start in the background. If the foreground window fully covers Slack, a supported read, list or search can activate the pinned Slack process once before input. Prefix --interaction=background to keep desktop focus. Prefix --interaction=foreground explicitly activates the pinned running Slack app once for a navigation/read/search/save command, then keeps the same source-verified AX and window/PID-targeted input. It leaves current focus unchanged afterward and stops on an observed app switch; no command is replayed automatically. inspect, read-media and permissions do not accept foreground interaction. Keys are window/PID-targeted after verifying the exact control. Direct DMs autocomplete search uses guarded temporary clipboard contents and Shift+Insert only with --allow-clipboard; --search= clears the query without clipboard use. Output is private live UI content."
+      "slack.swift inspect [--ui [--filter=TEXT] [--limit=1..500] [--depth=0..40] [--prepare]] | channels | dms [--search=TEXT --allow-clipboard] | read-channel NAME | read-dm NAME_OR_@HANDLE_OR_GROUP:ID_OR_GROUP-NAME:NAME [--allow-clipboard] | read-thread REF_OR_PERMALINK | read-media REF | read-transcript REF | save-media REF | search QUERY | channel NAME | send #CHANNEL|NAME|@HANDLE|group:ID|thread:REF --text=TEXT [--allow-clipboard] | edit REF --text=TEXT | delete REF --confirm-delete | permissions [--request]\nchannels lists exposed sidebar channels; dms lists the current DMs view and preserves its filters; read commands return currently loaded messages, not full history. Duplicate DM names require an exact @handle; group DMs use the group:ID reference emitted by dms. Channels, dms, conversation/thread reads, search and read-transcript accept --pages=1..10; transcript paging uses only scoped AXScrollToVisible and never presses timestamp/text buttons; read-media verifies attachment metadata, can recover a remembered result page within the current search, and accepts no paging flags; only conversation/thread reads accept --before=REF or --after=REF.\npermissions checks process trust and bounded real Slack AX role/children reads without input, scoped to the current execution context. Verify approved host execution before treating denied access as missing macOS setup. ready also requires post-event access; readable AX without it is inspection-only (exit 0). Missing trust or AX API disabled exits 3; missing/ambiguous Slack or other failed AX probes report unavailable and exit 1. --request explicitly requests the permission prompt/settings for missing trust or an API-disabled probe; it never grants access or resumes a command.\nsave-media requests one verified Download control after wrapper authorization and monitors background state until wrapper completion; it never opens the saved file.\nCommands start in the background. If the foreground window fully covers Slack, a supported read, list or search can activate the pinned Slack process once before input. Prefix --interaction=background to keep desktop focus. Prefix --interaction=foreground explicitly activates the pinned running Slack app once for a navigation/read/search/save command, then keeps the same source-verified AX and window/PID-targeted input. It leaves current focus unchanged afterward and stops on an observed app switch; no command is replayed automatically. inspect, read-media and permissions do not accept foreground interaction. Keys are window/PID-targeted after verifying the exact control. Direct DMs autocomplete search uses guarded temporary clipboard contents and Shift+Insert only with --allow-clipboard; --search= clears the query without clipboard use. Output is private live UI content."
     )
     exit(0)
   }
@@ -11691,19 +11796,7 @@ do {
     exit(Int32(try saveMedia(arguments[1], workspace!)))
   }
   if operation == "read-media" {
-    let first = try mediaObservation(workspace!)
-    try sampleDesktop("media-first-capture")
-    let second = try mediaObservation(workspace!)
-    try sampleDesktop("media-final-capture")
-    try emit([
-      "operation": operation, "requested": arguments[1], "pid": running.processIdentifier,
-      "observations": [first, second], "recovery": recoverySteps,
-      "desktop": [
-        "samples": desktopSamples,
-        "scope": "bounded desktop samples, not continuous proof",
-      ],
-      "verification": "Two read-only captures; reference binding is verified by the wrapper",
-    ])
+    try inspectMedia(arguments[1], workspace!, recoverSearch: request.recoverMediaSearch)
     exit(0)
   }
   let before = try structured ? identity(workspace!.root()) : snapshot(app)

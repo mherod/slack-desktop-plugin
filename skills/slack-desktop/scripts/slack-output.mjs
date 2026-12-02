@@ -2080,6 +2080,7 @@ export function mediaObservationOutput(observation) {
     workspace: workspaceIdentity(tree, null),
     view: narrowIdentity(null, root),
     observedAt: observation.content.observedAt,
+    ...(inspected.search ? { search: inspected.search } : {}),
     messages,
   };
 }

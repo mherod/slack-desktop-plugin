@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { collectSearchPages } from './slack-search-pages.mjs';
+import { collectSearchPages, searchMediaPage } from './slack-search-pages.mjs';
+import { compactOutput } from './slack-output.mjs';
 import { normalizeSearchQuery, validateSearchQueryTranslation } from './slack-search-query.mjs';
 
 // Synthetic AX receipts only: no real workspace, query or message content.
@@ -128,6 +129,16 @@ function envelope(frames, overrides = {}, batchOverrides = {}) {
     ...overrides,
   };
 }
+
+test('attachment page bindings use the verified query and filters across pages', () => {
+  const bookmark = (value) => searchMediaPage(value, compactOutput(value, 'search', value.searchPagination.query));
+  const first = frame().receipt;
+  const second = frame({ page: 2, ids: [6, 5, 4] }).receipt;
+  expect(bookmark(second)).toEqual({ page: 2, digest: bookmark(first).digest });
+  expect(bookmark(frame({ query: 'different' }).receipt).digest).not.toEqual(bookmark(first).digest);
+  second.searchPagination.scope[0].value = 'different';
+  expect(() => bookmark(second)).toThrow('filters differ from the native capture');
+});
 
 function addReset(f, focused = true) {
   const classes = [

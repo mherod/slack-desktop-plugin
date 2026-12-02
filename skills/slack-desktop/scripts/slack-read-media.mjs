@@ -96,10 +96,12 @@ function messages(compact) {
 function validEntry(entry, now, version) {
   const keys = Object.keys(entry ?? {});
   const base = ['workspace', 'messageRef', 'digest', 'rememberedAt'];
-  const extended = version === 2 && keys.length === 5 && keys.includes('media');
+  const extended = version === 2 && keys.includes('media');
   return (
     entry &&
-    (keys.length === 4 || extended) &&
+    (keys.length === 4 ||
+      (extended &&
+        (keys.length === 5 || (keys.length === 6 && validSearchMediaPage(entry.searchPage))))) &&
     base.every((key) => keys.includes(key)) &&
     typeof entry.workspace === 'string' &&
     entry.workspace.length <= 64 &&
@@ -113,6 +115,17 @@ function validEntry(entry, now, version) {
     entry.rememberedAt <= now &&
     entry.rememberedAt >= now - MAX_AGE &&
     (!extended || validRememberedMedia(entry.media, entry.messageRef))
+  );
+}
+
+function validSearchMediaPage(value) {
+  return (
+    value &&
+    Object.keys(value).length === 2 &&
+    Number.isSafeInteger(value.page) &&
+    value.page > 0 &&
+    typeof value.digest === 'string' &&
+    /^[a-f0-9]{64}$/.test(value.digest)
   );
 }
 
@@ -231,9 +244,14 @@ export async function rememberMediaReferences(cachePath, compacts) {
       const media = rememberedMedia(message, messageRef);
       const signature = hash([digest, media]);
       if (observed.has(key) && observed.get(key) !== signature) conflicts.add(key);
+      const previous = records.get(key);
+      const searchPage = observed.has(key) ? previous?.searchPage : compact.mediaSearchPage;
       observed.set(key, signature);
       if (media.length)
-        records.set(key, { workspace, messageRef, digest, rememberedAt: now, media });
+        records.set(key, {
+          workspace, messageRef, digest, rememberedAt: now, media,
+          ...(validSearchMediaPage(searchPage) ? { searchPage } : {}),
+        });
       else records.delete(key);
     }
   }
@@ -424,6 +442,56 @@ export function classifyMediaExposure(receipt, ref, bindings) {
     (a, b) => b.rememberedAt - a.rememberedAt || a.messageRef.localeCompare(b.messageRef)
   );
   return { status: 'absent', source: { workspace, messageRef: candidates[0].messageRef } };
+}
+
+export function hasRememberedSearchMedia(bindings, ref) {
+  return usableEntries(bindings).some(
+    (entry) => entry.searchPage && entry.media.some((item) => item.ref === ref)
+  );
+}
+
+export function planMediaSearchRecovery(receipt, ref, bindings, before, after) {
+  assert(
+    validSearchMediaPage(before) && validSearchMediaPage(after) &&
+      before.page === after.page && before.digest === after.digest,
+    `The current search page is unavailable or changed. ${refresh}`
+  );
+  const exposure = classifyMediaExposure(receipt, ref, bindings);
+  assert(exposure.status === 'absent', 'Only absent attachments can reopen a search page');
+  const { workspace, messageRef } = exposure.source;
+  const entry = usableEntries(bindings).find(
+    (item) => item.workspace === workspace && item.messageRef === messageRef
+  );
+  const page = entry?.searchPage;
+  const distance = Math.abs((page?.page ?? after.page) - after.page);
+  assert(
+    page?.digest === after.digest && distance > 0 && distance <= 9 &&
+      entry.media.some((item) => item.ref === ref),
+    `The attachment's remembered result is outside the current search or nine-page recovery range. ${refresh}`
+  );
+  return { workspace, messageRef, page, fromPage: after.page };
+}
+
+export function resolveRecoveredSearchMedia(receipt, ref, bindings, plan, before, after) {
+  const { workspace } = verifiedObservations(receipt);
+  assert(
+    workspace === plan.workspace &&
+      [before, after].every((page) => page?.page === plan.page.page && page.digest === plan.page.digest),
+    `The remembered search result page was not verified. ${refresh}`
+  );
+  const resolved = resolveMedia(receipt, ref, bindings);
+  const binding = usableEntries(bindings)
+    .find((entry) => entry.workspace === workspace && entry.messageRef === plan.messageRef)
+    ?.media.find((item) => item.ref === ref);
+  const digest = resolved.media.fileId
+    ? fileMetadataIdentity(resolved.media)
+    : hash(attachmentIdentity(resolved.media));
+  assert(
+    resolved.sources.some((source) => source.messageRef === plan.messageRef) &&
+      binding?.digest === digest,
+    `The recovered search attachment has a different source or identity. ${refresh}`
+  );
+  return { ...resolved, searchRecovery: { fromPage: plan.fromPage, page: plan.page.page } };
 }
 
 export function resolveMedia(receipt, ref, bindings) {

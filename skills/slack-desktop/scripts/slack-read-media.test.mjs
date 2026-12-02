@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   classifyMediaExposure,
+  hasRememberedSearchMedia,
   loadMediaReferences,
   parseMediaReference,
+  planMediaSearchRecovery,
   rememberMediaReferences,
   resolveMedia,
+  resolveRecoveredSearchMedia,
 } from './slack-read-media.mjs';
 
 const folders = [];
@@ -811,5 +814,57 @@ describe('source reopening eligibility', () => {
     expect((await lstat(location)).size).toBeLessThanOrEqual(512 * 1024);
     expect((await loadMediaReferences(location)).entries).toEqual(bindings.entries);
     expect(await readdir(path.dirname(location))).toEqual(['references.json']);
+  });
+});
+
+describe('remembered search attachment pages', () => {
+  const first = { page: 1, digest: 'a'.repeat(64) };
+  const later = { ...first, page: 3 };
+  const absent = receipt(observation([]));
+
+  for (const [attachment, ref] of [[file(), 'FDEMO'], [media(), ordinal]]) {
+    test(`recovers ${ref} only on its verified source page`, async () => {
+      const { bindings, location } = await remembered([message([attachment])], {
+        mediaSearchPage: first,
+        search: { query: 'private search phrase' },
+      });
+      const loaded = await loadMediaReferences(location);
+      expect(hasRememberedSearchMedia(loaded, ref)).toBe(true);
+      expect((await readFile(location, 'utf8'))).not.toContain('private search phrase');
+      const plan = planMediaSearchRecovery(absent, ref, loaded, later, later);
+      const recovered = receipt(observation([message([attachment])]));
+      expect(resolveRecoveredSearchMedia(recovered, ref, bindings, plan, first, first))
+        .toHaveProperty('searchRecovery', { fromPage: 3, page: 1 });
+      expect(() => resolveRecoveredSearchMedia(recovered, ref, bindings, plan, later, later))
+        .toThrow('remembered search result page was not verified');
+    });
+  }
+
+  test('stops on another search, current exposure or a changed page', async () => {
+    const { bindings } = await remembered([message([file()])], { mediaSearchPage: first });
+    const changed = { ...later, digest: 'b'.repeat(64) };
+    expect(() => planMediaSearchRecovery(absent, 'FDEMO', bindings, changed, changed))
+      .toThrow('outside the current search');
+    expect(() => planMediaSearchRecovery(absent, 'FDEMO', bindings, later, changed))
+      .toThrow('current search page is unavailable or changed');
+    const exposed = receipt(observation([message([file()])]));
+    expect(() => planMediaSearchRecovery(exposed, 'FDEMO', bindings, later, later))
+      .toThrow('Only absent attachments');
+    const distant = { ...later, page: 11 };
+    expect(() => planMediaSearchRecovery(absent, 'FDEMO', bindings, distant, distant))
+      .toThrow('nine-page recovery range');
+  });
+
+  test('rejects a file whose metadata or source changed after page recovery', async () => {
+    const { bindings } = await remembered([message([file()])], { mediaSearchPage: first });
+    const plan = planMediaSearchRecovery(absent, 'FDEMO', bindings, later, later);
+    const changed = receipt(observation([message([file({ label: 'Replacement' })])]));
+    expect(() => resolveRecoveredSearchMedia(changed, 'FDEMO', bindings, plan, first, first))
+      .toThrow('different source or identity');
+    const other = receipt(observation([message([file()], {
+      permalink: 'https://example.slack.com/archives/CDEMO/p1700000000000002',
+    })]));
+    expect(() => resolveRecoveredSearchMedia(other, 'FDEMO', bindings, plan, first, first))
+      .toThrow('different source or identity');
   });
 });

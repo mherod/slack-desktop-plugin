@@ -1,10 +1,19 @@
 // One child and one helper lease span reference validation and native input.
-// No selection token is sent until the caller has verified the fresh media binding.
-export async function runTranscript(
+// No selection token is sent until the caller has verified fresh media evidence.
+export async function runNativeSelection(
   command,
-  { signal, select, timeoutMs = 90000, terminationGraceMs = 1000, spawn = Bun.spawn }
+  {
+    signal, select, timeoutMs = 90000, terminationGraceMs = 1000, spawn = Bun.spawn,
+    operation = 'read-transcript',
+  }
 ) {
-  if (signal?.aborted) throw new Error('Transcript inspection cancelled before native work');
+  const mediaSearch = operation === 'read-media';
+  const label = mediaSearch ? 'Media search recovery' : 'Transcript inspection';
+  const attemptKey = mediaSearch ? 'navigationMayHaveBeenRequested' : 'openingMayHaveBeenRequested';
+  const inspectHint = mediaSearch
+    ? 'Inspect the current Slack search page before retrying.'
+    : 'Inspect the current Slack state before another command; do not replay an uncertain transcript opening.';
+  if (signal?.aborted) throw new Error(`${label} cancelled before native work`);
   const child = spawn(command, { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
   let timedOut = false;
   let interrupt;
@@ -42,23 +51,23 @@ export async function runTranscript(
   const decoder = new TextDecoder();
   const accept = async (value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value))
-      throw new Error('Invalid transcript protocol receipt');
+      throw new Error(`Invalid ${label.toLowerCase()} protocol receipt`);
     if (value.phase === 'select') {
-      if (preflight || result) throw new Error('Repeated or out-of-order transcript preflight');
+      if (preflight || result) throw new Error(`Repeated or out-of-order ${label.toLowerCase()} preflight`);
       preflight = value;
       try {
         const selected = await Promise.race([
           Promise.resolve().then(() => select(value)),
           interrupted.then((reason) => {
-            throw new Error(`Transcript selection ${reason}`);
+            throw new Error(`${mediaSearch ? label : 'Transcript selection'} ${reason}`);
           }),
         ]);
-        if (signal?.aborted || timedOut) throw new Error('Transcript selection cancelled');
+        if (signal?.aborted || timedOut) throw new Error(`${label} selection cancelled`);
         if (typeof selected?.token !== 'string' || !selected.token || selected.token.length > 200)
-          throw new Error('No verified transcript selection token');
+          throw new Error(`No verified ${mediaSearch ? 'media search' : 'transcript'} selection token`);
         context = selected.context;
         // A failed write/flush cannot prove that native did not receive the token.
-        openingMayHaveBeenRequested = true;
+        openingMayHaveBeenRequested = !mediaSearch || selected.token !== 'current';
         child.stdin.write(`${JSON.stringify({ token: selected.token })}\n`);
         await child.stdin.flush();
       } catch (error) {
@@ -73,7 +82,7 @@ export async function runTranscript(
     } else {
       if (result || (value.phase === 'result' && (!preflight || !context || selectionError))) {
         rejectedResult = value;
-        throw new Error('Transcript result has no verified selection');
+        throw new Error(`${mediaSearch ? label : 'Transcript'} result has no verified selection`);
       }
       result = value;
     }
@@ -82,7 +91,7 @@ export async function runTranscript(
     for await (const chunk of child.stdout) {
       totalBytes += chunk.byteLength;
       if (totalBytes > 32 * 1024 * 1024)
-        throw new Error('Transcript receipt exceeded output bounds');
+        throw new Error(`${mediaSearch ? label : 'Transcript'} receipt exceeded output bounds`);
       buffered += decoder.decode(chunk, { stream: true });
       for (;;) {
         const newline = buffered.indexOf('\n');
@@ -106,11 +115,11 @@ export async function runTranscript(
     if (buffered.trim()) await accept(JSON.parse(buffered));
     const nativeCode = await child.exited;
     if (signal?.aborted)
-      throw new Error('Transcript inspection cancelled; inspect current state before retrying');
+      throw new Error(`${label} cancelled; inspect current state before retrying`);
     if (timedOut)
-      throw new Error('Transcript inspection timed out; inspect current state before retrying');
+      throw new Error(`${label} timed out; inspect current state before retrying`);
     if (!result)
-      throw new Error('Native transcript result is missing; inspect current state before retrying');
+      throw new Error(`Native ${mediaSearch ? 'media search' : 'transcript'} result is missing; inspect current state before retrying`);
     return {
       code: selectionError ? 1 : nativeCode,
       context,
@@ -121,8 +130,8 @@ export async function runTranscript(
           ? {
               status: 'stopped',
               error: selectionError.message,
-              openingMayHaveBeenRequested,
-              next: openingMayHaveBeenRequested
+              [attemptKey]: openingMayHaveBeenRequested,
+              next: mediaSearch ? inspectHint : openingMayHaveBeenRequested
                 ? 'Transcript opening may have been requested. Inspect the current Slack state before another command; do not replay the opening.'
                 : 'Reread the source and follow an existing transcript hint; no transcript-opening token was sent.',
             }
@@ -136,13 +145,13 @@ export async function runTranscript(
       code: 1,
       context: null,
       receipt: {
-        operation: 'read-transcript',
+        operation,
         status: 'stopped',
         error: selectionError?.message ?? error.message,
-        openingMayHaveBeenRequested,
+        [attemptKey]: openingMayHaveBeenRequested,
         ...(preflight ? { preflight } : {}),
         ...(result || rejectedResult ? { nativeResult: result ?? rejectedResult } : {}),
-        next: 'Inspect the current Slack state before another command; do not replay an uncertain transcript opening.',
+        next: inspectHint,
       },
     };
   } finally {
@@ -151,4 +160,8 @@ export async function runTranscript(
     signal?.removeEventListener('abort', cancel);
     child.stdin.end();
   }
+}
+
+export function runTranscript(command, options) {
+  return runNativeSelection(command, options);
 }

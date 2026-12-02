@@ -3263,6 +3263,13 @@ describe('read-media command', () => {
     }
   });
 
+  test('reports the recovered search page in text and JSON', () => {
+    const searchRecovery = { fromPage: 2, page: 1 };
+    const compact = { ...result(), searchRecovery };
+    expect(formatOutput(compact)).toContain('Returned to Slack search page 1');
+    expect(JSON.parse(formatOutput(compact, 'json')).searchRecovery).toEqual(searchRecovery);
+  });
+
   test('shows fuller metadata and observed source actions without claiming content', () => {
     const compact = result();
     const output = formatOutput(compact);

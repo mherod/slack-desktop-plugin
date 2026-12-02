@@ -4453,6 +4453,16 @@ do {
 }
 do {
   check(directoryMemberCount("89 members") == 89 && directoryMemberCount("1 member") == 1 && directoryMemberCount("1,204 members") == 1204, "directory member counts are parsed")
+  let directoryPageLink = "p-channel_sidebar__link--page"
+  check(directoryLinkMatches("AXLink",[directoryPageLink],["AXPress"]), "pressable directory sidebar link remains supported")
+  check(directoryLinkMatches("AXGroup",["p-channel_sidebar__link",directoryPageLink],["AXScrollToVisible"]), "observed directory page group can use its owning row for keyboard activation")
+  check(!directoryLinkMatches("AXGroup",[directoryPageLink],[]), "generic group without the sidebar link class cannot trigger keyboard activation")
+  check(!directoryLinkMatches("AXButton",["p-channel_sidebar__link"],["AXPress"]), "other pressable sidebar controls cannot open the directory")
+  check(mediaSearchDestination("1:CDEMO:1700000000.000001",from:2,count:10)?.0 == 1,"remembered attachment can navigate to an earlier page")
+  check(mediaSearchDestination("10:DDEMO:1700000000.000001",from:1,count:10)?.0 == 10,"remembered attachment can navigate within nine pages")
+  check(mediaSearchDestination("11:CDEMO:1700000000.000001",from:1,count:11) == nil,"remembered attachment cannot exceed nine page changes")
+  check(mediaSearchDestination("1:FDEMO",from:2,count:10) == nil,"file ID alone cannot authorize search navigation")
+  check(mediaSearchDestination("1:CDEMO:1700000000.000001",from:1,count:10) == nil,"a bookmark for the current page does not permit navigation")
   for label in ["Unified directory","Unified Directory"] {
     check(directoryViewMatches("AXGroup",label,["p-view_contents--primary"]),"both observed exact directory view labels retain the primary-view boundary")
   }
@@ -5542,7 +5552,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6351 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6360 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

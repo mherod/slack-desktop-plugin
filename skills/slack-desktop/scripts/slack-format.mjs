@@ -44,6 +44,7 @@ const semanticKeys = new Set([
   'sources',
   'thread',
   'search',
+  'searchRecovery',
   'view',
   'query',
   'candidates',
@@ -1548,6 +1549,8 @@ function renderMedia(compact) {
     [kind, name, reference ? `[${reference}]` : ''].filter(Boolean).join(' · ') +
       workspaceSuffix(compact),
   ];
+  if (compact.searchRecovery)
+    lines.push(`Returned to Slack search page ${compact.searchRecovery.page} to verify the attachment.`);
   if (media.filename && media.filename !== media.label)
     lines.push(`Filename: ${field(media.filename, 200)}`);
   if (media.description)

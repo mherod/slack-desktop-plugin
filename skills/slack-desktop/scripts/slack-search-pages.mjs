@@ -1,4 +1,5 @@
 // Pure collection of independently verified native search-page receipts.
+import { createHash } from 'node:crypto';
 import { compactOutput } from './slack-output.mjs';
 
 const controls = new Set([
@@ -180,6 +181,32 @@ function observedScope(frame, empty) {
     'Search sort/filter controls are unavailable or ambiguous'
   );
   return scope;
+}
+
+export function searchMediaPage(frame, compact) {
+  const native = frame.searchPagination;
+  const search = compact.search;
+  if (!native || native.emptyResults !== false || !search || frame.threadTarget) return null;
+  requireState(
+    Number.isSafeInteger(search.page) &&
+      search.page > 0 &&
+      Number.isSafeInteger(search.pageCount) &&
+      search.pageCount >= search.page &&
+      native.page === search.page &&
+      native.pageCount === search.pageCount &&
+      typeof search.query === 'string' &&
+      search.query.length > 0 &&
+      same(compact.messages.map((message) => resultKey(message.permalink)), native.resultKeys),
+    'Attachment search page does not match its semantic capture'
+  );
+  const scope = observedScope(frame, false);
+  requireState(same(scope, native.scope), 'Attachment search filters differ from the native capture');
+  return {
+    page: search.page,
+    digest: createHash('sha256')
+      .update(JSON.stringify(canonical([search.query, search.pageCount, scope])))
+      .digest('hex'),
+  };
 }
 
 function verifiedFrame(frame, query, pid, index) {
