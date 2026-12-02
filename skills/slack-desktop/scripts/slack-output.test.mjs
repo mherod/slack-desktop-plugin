@@ -220,7 +220,7 @@ function removeCapturedSubtree(fixture, index) {
   );
 }
 
-function appDMThreadFixture(options = {}) {
+function appDMThreadFixture({ wrapped = false, ...options } = {}) {
   const f = threadFixture({ ...options, kind: 'dm' });
   // The app thread has an editable title instead of a conversation permalink.
   // Keep the absent node in the fixture builder so later node indexes stay unique.
@@ -233,7 +233,9 @@ function appDMThreadFixture(options = {}) {
   f.nodes[f.threadPane].classes.push('p-threads_flexpane__with_ai_apps');
   const editTitle = f.add(f.toolbar, 'AXButton', ['c-icon_button'], 'Edit thread name');
   const close = f.add(f.toolbar, 'AXButton', ['p-flexpane_header__control'], 'Close');
-  return { ...f, editTitle, close };
+  const scrollbar = wrapped ? f.add(f.threadPane, 'AXGroup', ['c-scrollbar__hider']) : null;
+  if (wrapped) f.nodes[f.threadList].parent = scrollbar;
+  return { ...f, editTitle, close, scrollbar };
 }
 
 describe('read-media source observations', () => {
@@ -365,13 +367,34 @@ describe('structured Slack threads', () => {
       f.add(node.parent, node.role, node.classes, node.label);
       expect(() => f.read()).toThrow('Individual DM thread caption');
     }
-    const wrappedList = appDMThreadFixture();
-    const wrapper = wrappedList.add(wrappedList.threadPane, 'AXGroup', ['c-scrollbar__hider']);
-    wrappedList.nodes[wrappedList.threadList].parent = wrapper;
-    expect(() => wrappedList.read()).toThrow('Individual DM thread caption');
     const misplacedPane = appDMThreadFixture();
     misplacedPane.nodes[misplacedPane.threadPane].parent = misplacedPane.view;
     expect(() => misplacedPane.read()).toThrow('Individual DM thread caption');
+  });
+
+  test('reads the observed scrollbar-wrapped app-DM list with a real root anchor', () => {
+    const f = appDMThreadFixture({ wrapped: true });
+    expect(f.read().thread.root.text).toBe('Root message');
+    expect(f.read().thread.replies).toHaveLength(2);
+    removeCapturedSubtree(f, f.rootMessage.item);
+    expect(f.read().thread.replies).toHaveLength(2);
+    f.nodes[f.replies[0].time].url = f.permalink('1700000001.000001');
+    expect(() => f.read()).toThrow('explicit permalink root proof');
+  });
+
+  test('app-DM scrollbar fallback requires one directly owned known wrapper', () => {
+    for (const [field, value] of [['role', 'AXButton'], ['classes', ['unknown']], ['parent', 0]]) {
+      const f = appDMThreadFixture({ wrapped: true });
+      f.nodes[f.scrollbar][field] = value;
+      expect(() => f.read(), field).toThrow();
+    }
+    const duplicate = appDMThreadFixture({ wrapped: true });
+    duplicate.add(duplicate.threadPane, 'AXGroup', ['c-scrollbar__hider']);
+    expect(() => duplicate.read()).toThrow('Individual DM thread caption');
+    const nested = appDMThreadFixture({ wrapped: true });
+    const inner = nested.add(nested.scrollbar, 'AXGroup', ['c-scrollbar__hider']);
+    nested.nodes[nested.threadList].parent = inner;
+    expect(() => nested.read()).toThrow('thread message list');
   });
 
   test('app-DM layout cannot replace root, workspace, conversation or reply proof', () => {
@@ -404,10 +427,12 @@ describe('structured Slack threads', () => {
         removeCapturedSubtree(f, f.pane);
       },
     ];
-    for (const mutate of mutations) {
-      const f = appDMThreadFixture();
-      mutate(f);
-      expect(() => f.read()).toThrow();
+    for (const wrapped of [false, true]) {
+      for (const mutate of mutations) {
+        const f = appDMThreadFixture({ wrapped });
+        mutate(f);
+        expect(() => f.read()).toThrow();
+      }
     }
     for (const id of ['CDEMO1', 'GDEMO1']) {
       const f = appDMThreadFixture();

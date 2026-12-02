@@ -2471,7 +2471,9 @@ func appDMThreadHeaderMatches(_ rows: [[String: Any]], paneIndex: Int, listIndex
     has(pane, "p-threads_flexpane__with_ai_apps"),
     let list = rows.first(where: { $0["index"] as? Int == listIndex }),
     list["role"] as? String == "AXList", has(list, "c-virtual_list__scroll_container"),
-    list["parent"] as? Int == paneIndex,
+    let listParent = list["parent"] as? Int,
+    listParent == paneIndex
+      || listParent == (one(children(paneIndex), "AXGroup", "c-scrollbar__hider")?["index"] as? Int),
     let toolbar = one(children(0), "AXToolbar", "p-flexpane_header"),
     let toolbarIndex = toolbar["index"] as? Int,
     let body = one(children(0), "AXGroup", "p-threads_flexpane_container"),

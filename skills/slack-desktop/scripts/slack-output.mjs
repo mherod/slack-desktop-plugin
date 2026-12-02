@@ -1440,12 +1440,13 @@ function appDMThreadHeaderMatches(tree, scope, pane, list) {
     const matches = nodes.filter((node) => node.role === role && hasClass(node, className));
     return matches.length === 1 ? matches[0] : null;
   };
+  const scrollbar = one(tree.children(pane), 'AXGroup', 'c-scrollbar__hider');
   if (
     scope.role !== 'AXGroup' ||
     !hasClass(scope, 'p-view_contents--secondary') ||
     pane.role !== 'AXGroup' ||
     !hasClass(pane, 'p-threads_flexpane__with_ai_apps') ||
-    list.parent !== pane.index
+    (list.parent !== pane.index && (!scrollbar || list.parent !== scrollbar.index))
   )
     return false;
   const toolbar = one(tree.children(scope), 'AXToolbar', 'p-flexpane_header');

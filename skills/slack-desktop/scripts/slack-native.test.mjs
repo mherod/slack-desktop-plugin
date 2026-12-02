@@ -3050,6 +3050,22 @@ for index in [1,2,3,4] {
 }
 check(!appDMThreadHeaderMatches(appThreadHeader,paneIndex:99,listIndex:6), "app-thread pane must be the retained pane")
 check(!appDMThreadHeaderMatches(appThreadHeader,paneIndex:5,listIndex:99), "app-thread list must be the retained list")
+var wrappedAppThreadHeader = appThreadHeader
+wrappedAppThreadHeader[6]["parent"] = 7
+wrappedAppThreadHeader.append(["index":7,"parent":5,"role":"AXGroup","classes":["c-scrollbar__hider"]])
+check(appThreadShape(wrappedAppThreadHeader), "app-thread message list may use the observed owned scrollbar wrapper")
+for (field,value) in [("role","AXButton" as Any),("classes",["unknown"] as Any),("parent",0 as Any)] {
+  var rows = wrappedAppThreadHeader; rows[7][field] = value
+  check(!appThreadShape(rows), "app-thread scrollbar retains its exact role, class and pane ownership")
+}
+check(!appThreadShape(Array(wrappedAppThreadHeader.dropLast())), "missing scrollbar cannot authorize its orphaned list")
+var duplicateAppScrollbar = wrappedAppThreadHeader
+duplicateAppScrollbar.append(["index":8,"parent":5,"role":"AXGroup","classes":["c-scrollbar__hider"]])
+check(!appThreadShape(duplicateAppScrollbar), "multiple app-thread scrollbar wrappers are ambiguous")
+var nestedAppScrollbar = wrappedAppThreadHeader
+nestedAppScrollbar.append(["index":8,"parent":7,"role":"AXGroup","classes":["c-scrollbar__hider"]])
+nestedAppScrollbar[6]["parent"] = 8
+check(!appThreadShape(nestedAppScrollbar), "nested scrollbar wrappers are not an observed app-thread shape")
 check(threadReplyControlMatches("AXButton", ["c-message__reply_count"], "2 replies"), "the conversation reply-count button opens a thread")
 check(threadReplyControlMatches("AXButton", ["c-button-unstyled", "c-search_message__count_pill"], "11 replies - Last reply 1 day ago") && threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "1 reply - Last reply 16 days ago"), "a search result's reply-count pill opens a thread")
 check(!threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "3 files") && !threadReplyControlMatches("AXButton", ["c-search_message__count_pill"], "replies"), "a search pill without a reply count is not a thread opener")
@@ -5588,7 +5604,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6399 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6406 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });
