@@ -3027,35 +3027,166 @@ describe('verified group DM reads', () => {
 });
 
 describe('verified DM foreword rows', () => {
-  function linkedForeword(f) {
+  function linkedForeword(f, { memberFirst = false, focusVisible = false } = {}) {
     const item = f.add(f.list, 'AXGroup', ['c-virtual_list__item'], '', {
       id: 'message-list_0000000000.000001',
     });
     const avatar = f.add(item, 'AXButton', ['p-new_im_foreword-entity__avatar-button']);
     const name = f.add(item, 'AXButton', ['p-new_im_foreword-entity__name_button'], 'Alex Example');
+    if (memberFirst) {
+      f.add(name, 'AXStaticText', [], 'Alex Example');
+      f.add(item, 'AXImage', ['is-inline'], 'Active');
+      f.add(item, 'AXStaticText', [], 'Example role');
+    }
     const description = f.add(item, 'AXGroup', ['p-message_pane__foreword__description']);
     const intro = f.add(
       description,
       'AXStaticText',
       [],
-      'This conversation is just between you and '
+      memberFirst
+        ? 'This conversation is just between '
+        : 'This conversation is just between you and '
     );
     const profile = f.add(
       description,
       'AXLink',
-      ['c-link', 'c-member_slug', 'c-member_slug--light', 'c-member_slug--link'],
+      [
+        'c-link',
+        ...(focusVisible ? ['c-link--focus-visible'] : []),
+        'c-member_slug',
+        'c-member_slug--light',
+        'c-member_slug--link',
+      ],
       '@Alex Example',
-      { url: 'https://demo.slack.com/team/UDEMO' }
+      { url: `https://demo${memberFirst ? '.enterprise' : ''}.slack.com/team/UDEMO` }
     );
     f.add(profile, 'AXStaticText', [], '@Alex Example');
     const outro = f.add(
       description,
       'AXStaticText',
       [],
-      '. Take a look at their profile to learn more about them.'
+      memberFirst
+        ? ' and you. Check out their profile to learn more about them.'
+        : '. Take a look at their profile to learn more about them.'
     );
+    if (memberFirst)
+      f.add(item, 'AXButton', ['c-button', 'c-button--outline', 'c-button--medium'], 'View Profile');
     return { item, avatar, name, description, intro, profile, outro };
   }
+
+  function readWelcomeFixture(f, operation) {
+    if (operation === 'read-media')
+      return mediaObservationOutput({
+        before: { ...f.receipt.after },
+        after: { ...f.receipt.after },
+        content: { ...f.receipt.content, truncated: false },
+      });
+    if (operation === 'inspect') f.receipt.after.nodes = [f.nodes[f.root]];
+    return compactOutput(f.receipt, operation, f.name);
+  }
+
+  test('retains all three real messages and media beside either individual welcome variant', () => {
+    for (const memberFirst of [false, true]) {
+      for (const focusVisible of [false, true]) {
+        for (const operation of ['read-dm', 'inspect', 'read-media']) {
+          const f = fixture('dm');
+          linkedForeword(f, { memberFirst, focusVisible });
+          const messages = [1, 2, 3].map((index) => {
+            const message = f.message(`1700000000.00000${index}`);
+            f.add(message.body, 'AXStaticText', [], `Actual message ${index}`);
+            return message;
+          });
+          const media = f.add(messages[2].body, 'AXGroup', ['c-pillow_file_container']);
+          f.add(media, 'AXLink', [], 'example.pdf', {
+            url: 'https://demo.slack.com/files/UDEMO/FFILE1/example.pdf',
+          });
+          const result = readWelcomeFixture(f, operation);
+          expect(result.messages.map((message) => message.id)).toEqual(
+            messages.map((message) => f.nodes[message.item].id)
+          );
+          expect(result.messages.map((message) => message.text)).toEqual([
+            'Actual message 1',
+            'Actual message 2',
+            'Actual message 3',
+          ]);
+          expect(result.messages[2].attachments[0].fileId).toBe('FFILE1');
+          expect(JSON.stringify(result)).not.toMatch(
+            /This conversation|Example role|View Profile|\/team\/UDEMO/
+          );
+          if (operation !== 'read-media') expect(result.coverage.complete).toBe(false);
+        }
+      }
+    }
+  });
+
+  test('the member-first welcome retains exact description, profile and message guards', () => {
+    const mutations = [
+      (f, w) => {
+        f.nodes[w.intro].label = 'This conversation is just between you and ';
+      },
+      (f, w) => {
+        f.nodes[w.outro].label = '. Take a look at their profile to learn more about them.';
+      },
+      (f, w) => {
+        f.nodes[w.profile].classes.push('unverified');
+      },
+      (f, w) => {
+        f.nodes[w.profile].classes.push('c-link--focus-visible');
+      },
+      (f, w) => {
+        f.nodes[w.profile].classes = f.nodes[w.profile].classes.filter(
+          (name) => name !== 'c-member_slug--link'
+        );
+      },
+      (f, w) => {
+        f.nodes[w.profile].url += '?extra=1';
+      },
+      (f, w) => {
+        f.nodes[w.profile].url = 'https://demo.enterprise.slack.com.example.com/team/UDEMO';
+      },
+      (f, w) => {
+        f.nodes[w.profile].parent = w.item;
+      },
+      (f, w) => {
+        f.add(w.description, 'AXLink', f.nodes[w.profile].classes, '@Other Example', {
+          url: f.nodes[w.profile].url,
+        });
+      },
+      (f, w) => {
+        f.add(w.item, 'AXGroup', ['p-message_pane__foreword__description']);
+      },
+      (f, w) => {
+        f.nodes[w.name].role = 'AXGroup';
+      },
+      (f, w) => {
+        f.nodes[w.item].id = 'message-list_1700000000.000001';
+      },
+      (f, w) => {
+        f.add(w.item, 'AXStaticText', ['c-timestamp'], 'Timestamp');
+      },
+    ];
+    for (const operation of ['read-dm', 'read-media']) {
+      for (const mutate of mutations) {
+        const f = fixture('dm');
+        const welcome = linkedForeword(f, { memberFirst: true, focusVisible: true });
+        mutate(f, welcome);
+        expect(() => readWelcomeFixture(f, operation)).toThrow('content container');
+      }
+    }
+  });
+
+  test('a recognized individual welcome never hides missing or ambiguous real message owners', () => {
+    for (const operation of ['read-dm', 'read-media']) {
+      for (const malformed of ['missing', 'ambiguous']) {
+        const f = fixture('dm');
+        linkedForeword(f, { memberFirst: true, focusVisible: true });
+        const messages = [1, 2, 3].map((index) => f.message(`1700000000.00000${index}`));
+        if (malformed === 'missing') f.nodes[messages[1].body].classes = [];
+        else f.add(messages[1].item, 'AXGroup', ['c-message_kit__actions']);
+        expect(() => readWelcomeFixture(f, operation)).toThrow('content container');
+      }
+    }
+  });
 
   test('omits the observed entity welcome with its owned canonical profile link', () => {
     for (const operation of ['read-dm', 'inspect']) {

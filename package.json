@@ -1,6 +1,6 @@
 {
   "name": "slack-desktop-plugin",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "private": true,
   "description": "Codex, ChatGPT and Claude Code plugin for reading and navigating Slack desktop on macOS.",
   "license": "MIT",
@@ -8,6 +8,6 @@
   "scripts": {
     "test": "bun test skills/slack-desktop/scripts",
     "check:manifests": "bun scripts/check-manifests.mjs",
-    "validate": "claude plugin validate ."
+    "validate": "bun scripts/check-manifests.mjs"
   }
 }

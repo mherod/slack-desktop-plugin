@@ -151,7 +151,10 @@ export function nativeGuardBundle(bundle, assertions, moduleCache) {
         '-module-cache-path',
         moduleCache,
       ],
-      compileTimeout: 120000,
+      // The guard entrypoint includes thousands of assertions and compiles in
+      // parallel with the other test fixtures. Bound compilation separately
+      // from the short runtime assertion deadline.
+      compileTimeout: 240000,
     },
     bundle.platform,
     bundle.sources.map((member) => (member === main ? { ...member, base64: replacement } : member))

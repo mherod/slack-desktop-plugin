@@ -176,6 +176,121 @@ globalThis.setTimeout=(callback,delay,...args)=>{
   }
 }
 
+describe.skipIf(process.platform !== 'darwin')('workspace discovery and switching wrapper boundaries', () => {
+  const inventory = () => {
+    const receipt = selected();
+    receipt.operation = 'workspaces';
+    delete receipt.requested;
+    delete receipt.selection;
+    return receipt;
+  };
+  const switched = (requested) => {
+    const receipt = selected();
+    receipt.requested = requested;
+    receipt.after = {
+      ...receipt.after,
+      url: 'https://app.slack.com/client/TTWO/CTWO',
+      name: 'Two',
+      entries: receipt.after.entries.map((row) => ({ ...row, current: !row.current })),
+    };
+    receipt.selection = { name: 'Two', domain: 'two.slack.com' };
+    receipt.switchAttempted = true;
+    receipt.workspaceSwitchMayHaveBeenRequested = true;
+    receipt.selector.verificationOpened = true;
+    return receipt;
+  };
+
+  test.each(['text', 'json', 'full-json'])(
+    'carries the discovered canonical reference through a background switch in %s',
+    async (format) => {
+      const discovery = await execute(
+        ['workspaces', '--interaction=background', '--format=json'],
+        inventory()
+      );
+      expect(discovery.code).toBe(0);
+      // Standalone workspace commands already exclude foreground recovery.
+      expect(discovery.args).toEqual(['workspaces']);
+      const destination = JSON.parse(discovery.stdout).workspaces[1];
+      expect(destination).toMatchObject({
+        name: 'Two',
+        ref: 'workspace:two.slack.com',
+        contextId: null,
+        id: null,
+        navigation: { command: 'switch-workspace', args: ['workspace:two.slack.com'] },
+      });
+      const result = await execute(
+        [destination.navigation.command, ...destination.navigation.args,
+          '--interaction=background', `--format=${format}`],
+        switched(destination.ref)
+      );
+      expect(result.code).toBe(0);
+      expect(result.args).toEqual(['switch-workspace', destination.ref]);
+      if (format === 'text') {
+        expect(result.stdout).toContain('Switched workspace: Two (TTWO; two.slack.com)');
+      } else {
+        const output = JSON.parse(result.stdout);
+        const resolution = format === 'full-json' ? output.resolution : output;
+        expect(resolution).toMatchObject({
+          status: 'ok',
+          workspace: { name: 'Two', ref: destination.ref, contextId: 'TTWO' },
+          switch: { requested: destination.ref, attempted: true, changed: true },
+        });
+      }
+    }
+  );
+
+  test.each([
+    ['wrong window', (receipt) => receipt.after.windowId++],
+    ['unchanged context', (receipt) => receipt.after.url = receipt.before.url],
+    ['foreign domain', (receipt) => receipt.after.entries[1].domain = 'foreign.slack.com'],
+    ['wrong selected row', (receipt) => receipt.selection = receipt.before.entries[0]],
+    ['unclosed verification selector', (receipt) => receipt.selector.closed = false],
+  ])('a %s cannot turn a destination press into verified success', async (_, change) => {
+    const receipt = switched('workspace:two.slack.com');
+    change(receipt);
+    const result = await execute(
+      ['switch-workspace', receipt.requested, '--interaction=background', '--format=full-json'],
+      receipt
+    );
+    expect(result.code).toBe(1);
+    const output = JSON.parse(result.stdout);
+    expect(output.resolution.status).toBe('stopped');
+    expect(output.resolution.workspaceSwitchMayHaveBeenRequested).toBe(true);
+    expect(output.resolution.switch).toBeUndefined();
+  });
+
+  test.each(['text', 'json', 'full-json'])(
+    'owned cleanup after a withheld destination press still reports no switch in %s',
+    async (format) => {
+      const receipt = selected();
+      receipt.requested = 'workspace:two.slack.com';
+      receipt.status = 'stopped';
+      receipt.error = 'Workspace switch deadline reached; input withheld';
+      receipt.selection = { name: 'Two', domain: 'two.slack.com' };
+      receipt.selector.cleanup = 'closed';
+      delete receipt.after;
+      const result = await execute(
+        ['switch-workspace', receipt.requested, '--interaction=background', `--format=${format}`],
+        receipt,
+        { nativeCode: 1 }
+      );
+      expect(result.code).toBe(1);
+      if (format === 'text') {
+        expect(result.stderr).toContain(receipt.error);
+      } else {
+        const output = JSON.parse(result.stdout);
+        const resolution = format === 'full-json' ? output.resolution : output;
+        expect(resolution).toMatchObject({
+          status: 'stopped',
+          workspaceSwitchMayHaveBeenRequested: false,
+          workspaceSelector: { cleanup: 'closed', closed: true },
+        });
+        expect(resolution.switch).toBeUndefined();
+      }
+    }
+  );
+});
+
 describe.skipIf(process.platform !== 'darwin')('workspace option wrapper boundaries', () => {
   test.each(['text', 'json', 'full-json'])(
     'forwards resolved member budgets with matching runtime in %s',

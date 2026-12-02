@@ -1109,7 +1109,24 @@ function verifiedDMForeword(item, tree, kind = 'dm') {
   const descriptionChildren = description ? tree.children(description) : [];
   const [intro, profile, outro] = descriptionChildren;
   const profileURL = parsedURL(profile?.url);
-  const profileClasses = ['c-link', 'c-member_slug', 'c-member_slug--light', 'c-member_slug--link'];
+  const profileClasses = [
+    'c-link',
+    'c-member_slug',
+    'c-member_slug--light',
+    'c-member_slug--link',
+    // Focus decoration is the one observed optional profile-link modifier.
+    ...(profile && hasClass(profile, 'c-link--focus-visible') ? ['c-link--focus-visible'] : []),
+  ];
+  const introductions = [
+    [
+      'This conversation is just between you and ',
+      '. Take a look at their profile to learn more about them.',
+    ],
+    [
+      'This conversation is just between ',
+      ' and you. Check out their profile to learn more about them.',
+    ],
+  ];
   // The observed individual-DM introduction owns one profile link. This is not
   // a general exception for links inside welcome rows or message-like sentinels.
   const linkedIntroduction =
@@ -1120,9 +1137,8 @@ function verifiedDMForeword(item, tree, kind = 'dm') {
     ) &&
     descriptionChildren.length === 3 &&
     intro.role === 'AXStaticText' &&
-    text(intro) === 'This conversation is just between you and ' &&
     outro.role === 'AXStaticText' &&
-    text(outro) === '. Take a look at their profile to learn more about them.' &&
+    introductions.some(([opening, closing]) => text(intro) === opening && text(outro) === closing) &&
     profile.role === 'AXLink' &&
     text(profile) &&
     profile.classes.length === profileClasses.length &&

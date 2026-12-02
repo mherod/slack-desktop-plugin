@@ -221,11 +221,11 @@ do {
 print("Passed \(checks) history recovery checks")
 `;
 
-async function run(command) {
+async function run(command, timeout) {
   const child = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
   const output = new Response(child.stdout).text();
   const errors = new Response(child.stderr).text();
-  const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+  const timer = setTimeout(() => child.kill('SIGKILL'), timeout);
   try {
     const [code, stdout, stderr] = await Promise.all([child.exited, output, errors]);
     expect({ code, stderr }).toEqual({ code: 0, stderr: '' });
@@ -247,11 +247,11 @@ async function run(command) {
         '/usr/bin/xcrun', 'swiftc', '-swift-version', '5',
         '-module-cache-path', path.join(directory, 'modules'),
         fileURLToPath(new URL('native/SlackHistory.swift', import.meta.url)), main, '-o', binary,
-      ]);
-      expect(await run([binary])).toBe('Passed 38 history recovery checks\n');
+      ], 120000);
+      expect(await run([binary], 10000)).toBe('Passed 38 history recovery checks\n');
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
   },
-  70000
+  150000
 );

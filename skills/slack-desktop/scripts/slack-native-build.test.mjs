@@ -411,7 +411,7 @@ test('guard bundle replaces only the explicit CLI entry and preserves utility by
   );
   expect(guards.sources.slice(1)).toEqual(bundle.sources.slice(1));
   expect(guards.hash).not.toBe(bundle.hash);
-  expect(guards.recipe.compileTimeout).toBe(120000);
+  expect(guards.recipe.compileTimeout).toBe(240000);
   expect(nativeCompileCommand(guards, inputs, path.join(f.directory, 'checks'))).toEqual([
     '/usr/bin/xcrun',
     'swiftc',

@@ -4259,6 +4259,35 @@ do {
     check(!linkedForeword(linked,[extra]), "an extra link or message evidence prevents introduction omission")
   }
   check(!linkedForeword(children:entity + [description]), "the linked introduction still requires one description owner")
+  let memberFirstIntro = ForewordNodeShape(role:"AXStaticText",classes:[],label:"This conversation is just between ")
+  let memberFirstOutro = ForewordNodeShape(role:"AXStaticText",classes:[],label:" and you. Check out their profile to learn more about them.")
+  let focusedClasses = ["c-link","c-link--focus-visible","c-member_slug","c-member_slug--light","c-member_slug--link"]
+  let focusedProfile = ForewordNodeShape(role:"AXLink",classes:focusedClasses,url:URL(string:"https://demo.enterprise.slack.com/team/UDEMO"),label:"@Alex Example")
+  let detailedEntity = Array(entity.prefix(2)) + [ForewordNodeShape(role:"AXImage",classes:["is-inline"],label:"Active"),ForewordNodeShape(role:"AXStaticText",classes:[],label:"Example role"),description,ForewordNodeShape(role:"AXButton",classes:["c-button","c-button--outline","c-button--medium"],label:"View Profile")]
+  let memberFirstLinked = [memberFirstIntro,focusedProfile,memberFirstOutro]
+  for (opening, closing) in [(intro,outro),(memberFirstIntro,memberFirstOutro)] {
+    for classes in [profileClasses,focusedClasses] {
+      let profile = ForewordNodeShape(role:"AXLink",classes:classes,url:focusedProfile.url,label:focusedProfile.label)
+      check(linkedForeword([opening,profile,closing],children:detailedEntity), "both exact individual introductions accept canonical enterprise profiles with either observed focus state")
+    }
+  }
+  check(!linkedForeword([intro,focusedProfile,memberFirstOutro],children:detailedEntity) && !linkedForeword([memberFirstIntro,focusedProfile,outro],children:detailedEntity), "individual introduction fragments cannot be mixed across observed copy variants")
+  for classes in [focusedClasses + ["unverified"],focusedClasses + ["c-link--focus-visible"],Array(focusedClasses.dropLast()),Array(focusedClasses.dropLast()) + ["c-link"]] {
+    let invalid = ForewordNodeShape(role:"AXLink",classes:classes,url:focusedProfile.url,label:focusedProfile.label)
+    check(!linkedForeword([memberFirstIntro,invalid,memberFirstOutro],children:detailedEntity), "focused individual profiles retain every required class and reject extra or repeated modifiers")
+  }
+  for url in ["https://demo.enterprise.slack.com.example.com/team/UDEMO","https://demo.enterprise.slack.com/team/UDEMO?extra=1","https://demo.enterprise.slack.com/team/UDEMO#part","https://demo.enterprise.slack.com/team/udemo","https://demo.enterprise.slack.com/archives/DDEMO1/p0000000000000001"] {
+    let invalid = ForewordNodeShape(role:"AXLink",classes:focusedClasses,url:URL(string:url),label:focusedProfile.label)
+    check(!linkedForeword([memberFirstIntro,invalid,memberFirstOutro],children:detailedEntity), "member-first introductions retain exact canonical Slack profile routes")
+  }
+  for extra in [focusedProfile,ForewordNodeShape(role:"AXGroup",classes:["c-message_kit__actions"]),ForewordNodeShape(role:"AXStaticText",classes:["c-timestamp"]),ForewordNodeShape(role:"AXGroup",classes:[],url:URL(string:"https://demo.slack.com/archives/DDEMO1/p0000000000000001"))] {
+    check(!linkedForeword(memberFirstLinked,[extra],children:detailedEntity), "member-first welcome evidence never hides links or genuine message content")
+  }
+  check(!linkedForeword(memberFirstLinked,children:detailedEntity + [description]) && !linkedForeword(memberFirstLinked,children:detailedEntity.filter { !$0.classes.contains("p-message_pane__foreword__description") }), "member-first introductions still require one directly owned description")
+  check(!linkedForeword(memberFirstLinked,children:detailedEntity,kind:"channel"), "member-first individual introductions cannot authorize a channel welcome")
+  for (id,role,classes) in [("message-list_1700000000.000001","AXGroup",["c-virtual_list__item"]),("message-list_0000000000.000001","AXRow",["c-virtual_list__item"]),("message-list_0000000000.000001","AXGroup",[String]()),("message-list_0000000000.000001","AXGroup",["c-virtual_list__item","c-message_kit__actions"])] {
+    check(!isConversationForeword(id,role,classes,detailedEntity,detailedEntity + memberFirstLinked,descriptionChildren:memberFirstLinked), "member-first introductions retain exact sentinel row identity and never hide an actions owner")
+  }
 }
 do {
   let exposed = ["1700000100.000001","1700000200.000001","1700000300.000001"]
@@ -5136,6 +5165,18 @@ func rejectedWorkspaceEscape(_ body: () throws -> Void) -> Bool {
   do { try body(); return false } catch { return true }
 }
 do {
+  let startedAt = Date(timeIntervalSince1970:100)
+  let budget = WorkspaceActionBudget(startedAt:startedAt)
+  check(budget.navigationDeadline == startedAt.addingTimeInterval(15), "slow selector cleanup must not extend the navigation input deadline")
+  var now = budget.navigationDeadline
+  var trace:[String] = []
+  try postWorkspaceEscape(deadline:budget.ownedSelectorCloseDeadline(now:now),now:{now},interrupted:{false},preflight:{trace.append("verify");now=now.addingTimeInterval(1)},down:{trace.append("down")},up:{trace.append("up")},wait:{})
+  check(trace == ["verify","down","up"], "owned selector gets one guarded close even after the navigation budget expires")
+  now = startedAt.addingTimeInterval(22); trace=[]
+  check(rejectedWorkspaceEscape { try postWorkspaceEscape(deadline:budget.ownedSelectorCloseDeadline(now:now),now:{now},interrupted:{false},preflight:{trace.append("verify");now=now.addingTimeInterval(1)},down:{trace.append("down")},up:{trace.append("up")},wait:{}) } && trace == ["verify"], "owned selector deadline is clipped to the original hard cap even if verification begins late")
+  check(budget.ownedSelectorCloseDeadline(now:startedAt) == startedAt.addingTimeInterval(8), "early selector cleanup has a short budget rather than the remaining operation cap")
+}
+do {
   var trace:[String] = []
   var now = Date(timeIntervalSince1970:100)
   let deadline = Date(timeIntervalSince1970:101)
@@ -5660,11 +5701,11 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6414 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6442 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
   },
-  150000
+  270000
 );

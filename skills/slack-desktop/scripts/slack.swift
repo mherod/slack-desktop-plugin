@@ -2122,20 +2122,30 @@ func isConversationForeword(
   // Only the observed entity introduction owns a profile link. Keep other
   // welcome links and all message-bearing sentinels outside this exception.
   let profileClasses = ["c-link", "c-member_slug", "c-member_slug--light", "c-member_slug--link"]
+  let introductions = [
+    ("This conversation is just between you and ",
+     ". Take a look at their profile to learn more about them."),
+    ("This conversation is just between ",
+     " and you. Check out their profile to learn more about them."),
+  ]
   func linkedIntroduction() -> Bool {
     guard kind == "dm", descriptionChildren.count == 3,
       layouts[1].allSatisfy({ expectedRole, expectedClass in
         children.filter { $0.role == expectedRole && $0.classes.contains(expectedClass) }.count == 1
       }),
       descriptionChildren[0].role == "AXStaticText",
-      descriptionChildren[0].label == "This conversation is just between you and ",
       descriptionChildren[2].role == "AXStaticText",
-      descriptionChildren[2].label == ". Take a look at their profile to learn more about them."
+      introductions.contains(where: {
+        descriptionChildren[0].label == $0.0 && descriptionChildren[2].label == $0.1
+      })
     else { return false }
     let profile = descriptionChildren[1]
+    // Focus decoration is the one observed optional profile-link modifier.
+    let requiredProfileClasses = profileClasses
+      + (profile.classes.contains("c-link--focus-visible") ? ["c-link--focus-visible"] : [])
     guard profile.role == "AXLink", !profile.label.isEmpty,
-      profile.classes.count == profileClasses.count,
-      profileClasses.allSatisfy({ profile.classes.contains($0) }),
+      profile.classes.count == requiredProfileClasses.count,
+      requiredProfileClasses.allSatisfy({ profile.classes.contains($0) }),
       let url = profile.url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
       parts.scheme == "https", let host = parts.host, host == host.lowercased(),
       host == "slack.com" || host.hasSuffix(".slack.com"),

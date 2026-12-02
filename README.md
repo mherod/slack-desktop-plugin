@@ -149,11 +149,10 @@ The helper runs locally and returns captured Slack content to the assistant sess
 
 ```sh
 bun run test              # unit and native-harness tests
-bun run check:manifests   # manifest versions, catalog paths and bundled assets
-bun run validate          # additional Claude Code packaging validation
+bun run validate          # manifest versions, catalog paths and bundled assets
 ```
 
-There are no dependencies to install. The tests drive the Swift helper against stubbed accessibility trees, so they need macOS and the Xcode Command Line Tools but not Slack or any permissions. CI runs the manifest check and the test suite on a hosted macOS runner for every push to `main` and every pull request.
+There are no dependencies to install. Validation uses the repository's own checks and does not require the Claude CLI. `check:manifests` is an alias for the same check. The tests drive the Swift helper against stubbed accessibility trees, so they need macOS and the Xcode Command Line Tools but not Slack or any permissions. CI runs the manifest check and the test suite on a hosted macOS runner for every push to `main` and every pull request.
 
 When you release, bump the version in `plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `package.json` together. Keep the OpenAI interface metadata in the portable and compatibility manifests identical.
 

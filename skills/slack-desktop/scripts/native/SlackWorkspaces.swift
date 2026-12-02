@@ -872,6 +872,24 @@ enum WorkspaceSelectorCloseState: String {
     return true
   }
 }
+struct WorkspaceActionBudget {
+  let navigationDeadline: Date
+  private let finalDeadline: Date
+
+  init(startedAt: Date) {
+    // Covers the navigation phases, including one ignored rail AXPress and its
+    // focus-and-Return fallback. Cleanup may not extend this input window.
+    navigationDeadline = startedAt.addingTimeInterval(15)
+    finalDeadline = navigationDeadline.addingTimeInterval(8)
+  }
+
+  func ownedSelectorCloseDeadline(now: Date) -> Date {
+    // Reserve a separate bounded window for this command's one guarded close.
+    // Slow picker observations can exhaust navigation before cleanup begins.
+    min(now.addingTimeInterval(8), finalDeadline)
+  }
+}
+
 func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Workspace) throws
   -> [String: Any]
 {
@@ -887,12 +905,13 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
     "observedAt": ISO8601DateFormatter().string(from: Date()),
   ]
   if let requested { result["requested"] = requested }
-  // Covers one ignored AXPress wait plus the focus-and-Return fallback.
-  let deadline = Date().addingTimeInterval(15)
+  let budget = WorkspaceActionBudget(startedAt: Date())
+  let deadline = budget.navigationDeadline
   func closeOwnedSelector() throws {
     guard let ownedSelector, closeState.begin() else { return }
     try closeWorkspaceSelector(
-      ownedSelector.selector, ownedSelector.workspace, ownedSelector.view, deadline,
+      ownedSelector.selector, ownedSelector.workspace, ownedSelector.view,
+      budget.ownedSelectorCloseDeadline(now: Date()),
       beforeEscape: { closeState = .unverified })
     closeState = .closed
   }
