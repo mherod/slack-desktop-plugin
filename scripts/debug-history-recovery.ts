@@ -50,6 +50,13 @@ if (!coverage) throw new Error('Coverage omitted the actual history policy');
 console.log(JSON.stringify({source: path.basename(sourcePath), sha256: createHash('sha256').update(source).digest('hex'), coverage: coverage.summary}));
 
 const mutations = [
+  {name: 'capture retry bound', from: 'for attempt in 1...2', to: 'for attempt in 1...3'},
+  {name: 'captured URL identity', from: 'page.capturedURL == expectedURL', to: 'true'},
+  {name: 'observed URL identity', from: 'page.observedURL == expectedURL', to: 'true'},
+  {name: 'capture title equality', from: 'if page.capturedTitle == page.observedTitle', to: 'if true'},
+  {name: 'capture identity presence', from: '!page.capturedTitle.isEmpty, !page.observedTitle.isEmpty', to: 'true'},
+  {name: 'capture pause guard', from: 'if attempt < 2 { try pause() }', to: 'if false { try pause() }'},
+  {name: 'capture deadline', from: 'guard now() < deadline else', to: 'guard true else', all: true},
   {name: 'older direction', from: 'if target < oldest { return "older" }', to: 'if target < oldest { return "newer" }'},
   {name: 'newer direction', from: 'if target > newest { return "newer" }', to: 'if target > newest { return "older" }'},
   {name: 'interior gap', from: '  return nil\n}', to: '  return "older"\n}'},

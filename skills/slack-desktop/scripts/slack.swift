@@ -11937,6 +11937,7 @@ do {
   ) throws -> (receipt: [String: Any], threadReplyCount: Int?) {
     var threadReplyCount: Int?
     var extra: [String: Any] = [:]
+    var capturedAfter: [String: Any]?
     let observedDMs = operation == "dms" ? try firstDMHubPage(workspace!) : nil
     if let observedDMs {
       let captured = try dmHubContent(workspace!, observedDMs, deadline: batchDeadline)
@@ -11961,34 +11962,60 @@ do {
         )
       }
       if !listingOperation { extra["pagination"] = try paginate(workspace!, target, page) }
-      let captureRoot = try workspace!.root()
-      extra["content"] = try contentSnapshot(captureRoot)
-      let afterRoot = try workspace!.root()
-      try require(
-        try queryFields(afterRoot).isEmpty,
-        "Query overlay appeared during capture; no structured output returned")
-      try require(
-        observedURL != nil
-          && (attr(captureRoot, kAXURLAttribute) as? URL)?.absoluteString == observedURL
-          && (attr(afterRoot, kAXURLAttribute) as? URL)?.absoluteString == observedURL
-          && (listingOperation || target["url"] as? String == observedURL),
-        "Conversation changed during capture; no structured output returned")
-      if let requestedThread {
-        let current = try threadView(afterRoot)
-        threadReplyCount = current?.replyCount
+      // Pagination runs once. A title that changes while the tree is read can
+      // be recaptured once without navigating or scrolling the page again.
+      let stable = try stableHistoryCapture(
+        observedURL ?? "", deadline: Date().addingTimeInterval(18), capture: {
+        let captureRoot = try workspace!.root()
         try require(
-          current?.matches(requestedThread) == true
-            && current?.header.messageTS == target["rootTS"] as? String
-            && current?.header.host == target["requestedHost"] as? String
-            && current?.loaded == true,
-          "Thread changed during capture; no thread content returned")
-      }
-      if let pagination = extra["pagination"] as? [String: Any],
-        let expected = pagination["afterTimestamps"] as? [String]
-      {
+          observedURL != nil
+            && (attr(captureRoot, kAXURLAttribute) as? URL)?.absoluteString == observedURL
+            && (listingOperation || target["url"] as? String == observedURL),
+          "Conversation changed before capture; no structured output returned")
+        let content = try contentSnapshot(captureRoot)
+        let afterRoot = try workspace!.root()
         try require(
-          try pageRows(afterRoot, target).map { $0.timestamp } == expected,
-          "Message page changed during capture; read again for fresh page references")
+          try queryFields(afterRoot).isEmpty,
+          "Query overlay appeared during capture; no structured output returned")
+        try require(
+          (attr(captureRoot, kAXURLAttribute) as? URL)?.absoluteString == observedURL
+            && (attr(afterRoot, kAXURLAttribute) as? URL)?.absoluteString == observedURL,
+          "Conversation changed during capture; no structured output returned")
+        if let requestedThread {
+          let current = try threadView(afterRoot)
+          threadReplyCount = current?.replyCount
+          try require(
+            current?.matches(requestedThread) == true
+              && current?.header.messageTS == target["rootTS"] as? String
+              && current?.header.host == target["requestedHost"] as? String
+              && current?.loaded == true,
+            "Thread changed during capture; no thread content returned")
+        }
+        if let pagination = extra["pagination"] as? [String: Any],
+          let expected = pagination["afterTimestamps"] as? [String]
+        {
+          try require(
+            try pageRows(afterRoot, target).map { $0.timestamp } == expected,
+            "Message page changed during capture; read again for fresh page references")
+        }
+        let after = identity(try workspace!.root())
+        let capturedRoot = (content["nodes"] as? [[String: Any]])?.first
+        try require(capturedRoot?["role"] as? String == "AXWebArea",
+          "History capture root is unavailable")
+        return HistoryPageCapture(
+          content: content, capturedTitle: capturedRoot?["label"] as? String ?? "",
+          capturedURL: capturedRoot?["url"] as? String ?? "",
+          observedTitle: after["title"] as? String ?? "",
+          observedURL: after["url"] as? String ?? "")
+      }, pause: {
+        settle()
+        try sampleDesktop("verify-page-capture")
+      })
+      extra["content"] = stable.page.content
+      extra["captureStability"] = ["captures": stable.captures, "stable": true]
+      capturedAfter = ["title": stable.page.observedTitle, "url": stable.page.observedURL]
+      if stable.captures > 1 {
+        recoverySteps.append("Recaptured the verified message page once after its title changed; no scroll repeated")
       }
       extra["target"] = target
     } else if let root = try workspace?.root() {
@@ -11996,7 +12023,7 @@ do {
       extra["content"] = try contentSnapshot(root)
       if operation == "channel" { extra["target"] = target }
     }
-    let after = try structured ? identity(workspace!.root()) : snapshot(app)
+    let after = try capturedAfter ?? (structured ? identity(workspace!.root()) : snapshot(app))
     let foregroundAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     let cursorAfter = CGEvent(source: nil)?.location ?? .zero
     try sampleDesktop("finish")

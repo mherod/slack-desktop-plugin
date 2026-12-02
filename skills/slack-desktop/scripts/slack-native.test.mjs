@@ -4310,6 +4310,22 @@ do {
   check(stale.scrolls == 1 && actions.map { $0.0 } == ["older", "newer"], "changed pre-input rows are replanned without posting stale input")
 }
 do {
+  let url = "https://app.slack.com/client/TEXAMPLE/DEXAMPLE"
+  var captures = 0
+  let result = try stableHistoryCapture(url, deadline: Date().addingTimeInterval(10), capture: {
+    captures += 1
+    return HistoryPageCapture(content: captures, capturedTitle: captures == 1 ? "Example - 2 new items" : "Example - 3 new items",
+      capturedURL: url, observedTitle: "Example - 3 new items", observedURL: url)
+  }, pause: {})
+  check(result.captures == 2 && result.page.content == 2 && result.page.capturedTitle == result.page.observedTitle, "history recapture retains one internally consistent whole page")
+  do {
+    _ = try stableHistoryCapture(url, deadline: Date().addingTimeInterval(10), capture: {
+      HistoryPageCapture(content: 1, capturedTitle: "Example", capturedURL: url, observedTitle: "Example", observedURL: url + "/changed")
+    }, pause: {fatalError("changed destination cannot recapture")})
+    fatalError("changed URL must fail")
+  } catch {check(String(describing:error).contains("destination changed"), "history title recovery never relaxes URL identity")}
+}
+do {
   let header = ["c-button-unstyled","c-icon_button","p-flexpane_header__control"]
   check(threadCloseButtonMatches("AXButton","Close",header,true), "the enabled header Close button closes the thread pane")
   check(!threadCloseButtonMatches("AXButton","Close",header,false), "a disabled Close button is refused")
@@ -5644,7 +5660,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6412 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6414 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

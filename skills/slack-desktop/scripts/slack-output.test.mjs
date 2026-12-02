@@ -2425,6 +2425,14 @@ describe('corroborated conversation title markers', () => {
     return compactOutput(f.receipt, 'inspect');
   };
 
+  test.each(['title', 'url'])('a capture-stability claim cannot override changed %s evidence', (field) => {
+    const f = fixture('dm');
+    f.message('1700000000.000001');
+    f.receipt.after[field] += ' changed';
+    f.receipt.captureStability = { captures: 2, stable: true };
+    expect(() => read(f)).toThrow('Conversation changed between verification and extraction');
+  });
+
   test('reads exact verified targets with a single observed leading title marker', () => {
     for (const f of variants()) {
       title(f, f.name, '* ');

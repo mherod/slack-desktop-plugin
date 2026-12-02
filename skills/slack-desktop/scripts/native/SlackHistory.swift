@@ -1,5 +1,46 @@
 import Foundation
 
+struct HistoryPageCapture<Content> {
+  let content: Content
+  let capturedTitle: String
+  let capturedURL: String
+  let observedTitle: String
+  let observedURL: String
+}
+struct StableHistoryCapture<Content> {
+  let page: HistoryPageCapture<Content>
+  let captures: Int
+}
+// The caller verifies the same destination and row inventory on every capture.
+// Only the read is repeated: no navigation or scrolling belongs in this closure.
+func stableHistoryCapture<Content>(
+  _ expectedURL: String, deadline: Date, now: () -> Date = { Date() },
+  capture: () throws -> HistoryPageCapture<Content>, pause: () throws -> Void
+) throws -> StableHistoryCapture<Content> {
+  for attempt in 1...2 {
+    guard now() < deadline else {
+      throw HistoryRecoveryFailure(description: "History capture deadline reached")
+    }
+    let page = try capture()
+    guard now() < deadline else {
+      throw HistoryRecoveryFailure(description: "History capture deadline reached")
+    }
+    guard !expectedURL.isEmpty, page.capturedURL == expectedURL,
+      page.observedURL == expectedURL
+    else {
+      throw HistoryRecoveryFailure(description: "History capture destination changed")
+    }
+    guard !page.capturedTitle.isEmpty, !page.observedTitle.isEmpty else {
+      throw HistoryRecoveryFailure(description: "History capture identity is unavailable")
+    }
+    if page.capturedTitle == page.observedTitle {
+      return StableHistoryCapture(page: page, captures: attempt)
+    }
+    if attempt < 2 { try pause() }
+  }
+  throw HistoryRecoveryFailure(description: "History capture title did not settle")
+}
+
 struct HistoryRow<Element> {
   let element: Element
   let timestamp: String

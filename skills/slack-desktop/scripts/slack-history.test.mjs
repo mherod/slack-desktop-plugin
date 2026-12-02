@@ -124,6 +124,100 @@ do {
   }, scroll: {_,way,attempt in inputs.append((way,attempt)); return .posted}, wait: wait)
   fatalError("one sighting of a boundary must not count as stable")
 } catch {check(inputs.count == 1 && String(describing:error).contains("did not settle"), "unstable post-scroll rows stop without more input")}
+reset([4,5])
+let pageURL = "https://app.slack.com/client/TEXAMPLE/DEXAMPLE"
+func page(_ value: Int, _ captured: String, _ observed: String, _ url: String? = nil) -> HistoryPageCapture<Int> {
+  HistoryPageCapture(content: value, capturedTitle: captured, capturedURL: pageURL,
+    observedTitle: observed, observedURL: url ?? pageURL)
+}
+let stablePage = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+  reads += 1
+  return reads == 1 ? page(1, "Example - 2 new items", "Example - 3 new items") : page(2, "Example - 3 new items", "Example - 3 new items")
+}, pause: wait)
+check(stablePage.captures == 2 && stablePage.page.content == 2 && reads == 2, "a drifting title recaptures the whole page without replaying pagination")
+check(stablePage.page.capturedTitle == stablePage.page.observedTitle, "accepted capture keeps exact title equality")
+
+reset([4,5])
+let unchangedPage = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+  reads += 1; return page(3, "Example", "Example")
+}, pause: {fatalError("a stable capture must not wait")})
+check(unchangedPage.captures == 1 && reads == 1, "a stable page needs only one capture")
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1; return page(1, "Before", "After")
+  }, pause: wait)
+  fatalError("persistent title drift must stop")
+} catch {check(reads == 2 && String(describing:error).contains("did not settle"), "capture retries have a two-capture bound")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1; return page(1, "Example", "Example", "https://app.slack.com/client/TEXAMPLE/DOTHER")
+  }, pause: {fatalError("changed destination must not retry")})
+  fatalError("changed destination must stop")
+} catch {check(reads == 1 && String(describing:error).contains("destination changed"), "URL drift is never retried")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1
+    return HistoryPageCapture(content: 1, capturedTitle: "Example", capturedURL: "https://app.slack.com/client/TOTHER/DEXAMPLE",
+      observedTitle: "Example", observedURL: pageURL)
+  }, pause: {fatalError("a foreign capture must not retry")})
+  fatalError("foreign captured URL must stop")
+} catch {check(reads == 1 && String(describing:error).contains("destination changed"), "the captured URL must independently match")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1; return page(1, "Before", "After")
+  }, pause: {throw HistoryRecoveryFailure(description: "foreground changed")})
+  fatalError("pause guard must propagate")
+} catch {check(reads == 1 && String(describing:error) == "foreground changed", "a guard failure before recapture prevents the second read")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1
+    if reads == 2 {throw HistoryRecoveryFailure(description: "rows changed")}
+    return page(1, "Before", "After")
+  }, pause: wait)
+  fatalError("recapture scope guard must propagate")
+} catch {check(reads == 2 && String(describing:error) == "rows changed", "second capture revalidates the page instead of merging observations")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock, now: {clock}, capture: {
+    reads += 1; return page(1, "Example", "Example")
+  }, pause: wait)
+  fatalError("expired capture must stop")
+} catch {check(reads == 0, "deadline prevents a new capture")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(0.1), now: {clock}, capture: {
+    reads += 1; clock = clock.addingTimeInterval(0.2); return page(1, "Example", "Example")
+  }, pause: wait)
+  fatalError("late capture must stop")
+} catch {check(reads == 1, "capture completion must still meet its deadline")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: { () throws -> HistoryPageCapture<Int> in
+    reads += 1; throw HistoryRecoveryFailure(description: "thread replaced")
+  }, pause: {fatalError("scope failure must not retry")})
+  fatalError("scope error must propagate")
+} catch {check(reads == 1 && String(describing:error) == "thread replaced", "capture scope errors propagate unchanged")}
+
+reset([4,5])
+do {
+  _ = try stableHistoryCapture(pageURL, deadline: clock.addingTimeInterval(10), now: {clock}, capture: {
+    reads += 1; return page(1, "", "")
+  }, pause: wait)
+  fatalError("empty titles must not verify")
+} catch {check(reads == 1, "missing identity stops before recapture")}
 print("Passed \(checks) history recovery checks")
 `;
 
@@ -154,7 +248,7 @@ async function run(command) {
         '-module-cache-path', path.join(directory, 'modules'),
         fileURLToPath(new URL('native/SlackHistory.swift', import.meta.url)), main, '-o', binary,
       ]);
-      expect(await run([binary])).toBe('Passed 26 history recovery checks\n');
+      expect(await run([binary])).toBe('Passed 38 history recovery checks\n');
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
