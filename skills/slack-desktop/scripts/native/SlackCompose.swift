@@ -594,10 +594,7 @@ func requireOnlyMessageMenu(_ root: AXUIElement, _ menu: AXUIElement) throws {
 }
 
 func postEscape(_ workspace: Workspace) {
-  guard CGPreflightPostEventAccess(),
-    CGEventSource.flagsState(.combinedSessionState).intersection([
-      .maskCommand, .maskControl, .maskAlternate, .maskShift,
-    ]).isEmpty, NSEvent.pressedMouseButtons == 0, (try? requireForegroundInput()) != nil
+  guard CGPreflightPostEventAccess(), heldInput().isEmpty, (try? requireForegroundInput()) != nil
   else { return }
   AXWalkMemo.invalidate()
   CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true)?.postToPid(workspace.pid)

@@ -194,6 +194,7 @@ func emit(_ value: [String: Any]) throws {
   if receipt["error"] != nil, let firstGroupPickerRejection {
     receipt["groupPickerState"] = firstGroupPickerRejection
   }
+  if receipt["error"] != nil, searchPicker != .closed { receipt["searchPickerMayBeOpen"] = true }
   let data = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
   print(String(decoding: data, as: UTF8.self))
   if scoped.scopeFailed {
@@ -604,7 +605,7 @@ struct FocusReturnEvidence: Equatable {
   let queryOpen: Bool
   let windowMatches: Bool
   let alreadyOpened: Bool
-  let inputHeld: Bool
+  let heldInput: [String]
 }
 // Return goes to whatever holds focus, so it is posted only when the exact
 // target owns focus and no composer, text field or Search picker could take it.
@@ -616,7 +617,9 @@ func focusReturnBlocker(_ evidence: FocusReturnEvidence) -> String? {
     return "A text field or composer holds focus; Return withheld so no draft or query is submitted"
   }
   if !evidence.targetFocused { return "Control did not take focus; Return withheld" }
-  if evidence.inputHeld { return "Physical input held; input withheld" }
+  if !evidence.heldInput.isEmpty {
+    return HeldInputFailure(held: evidence.heldInput, withheld: "input").description
+  }
   return nil
 }
 func editableFocus(_ role: String, _ classes: [String]) -> Bool {
@@ -685,9 +688,7 @@ func focusReturnActivation(
     queryOpen: try !queryFields(root).isEmpty,
     windowMatches: try windowId(workspace.window, workspace.pid) == expected,
     alreadyOpened: try opened(),
-    inputHeld: !CGEventSource.flagsState(.combinedSessionState).intersection([
-      .maskCommand, .maskControl, .maskAlternate, .maskShift,
-    ]).isEmpty || NSEvent.pressedMouseButtons != 0)
+    heldInput: heldInput())
   if evidence.alreadyOpened {
     recoverySteps.append("\(what) opened after AXPress while focus was being prepared")
     return .press
@@ -1347,36 +1348,89 @@ func matchesDestination(_ node: Node, _ query: String, _ kind: Destination) thro
 // A Search picker left open covers the rest of Slack's accessibility tree, so
 // every later command fails. When a picker-driven command stops with the picker
 // still open, close it once with a targeted Escape. Escape never submits a query.
-func closeLeftoverPicker(_ workspace: Workspace, _ pid: pid_t) {
-  guard let root = try? workspace.root(), let fields = try? queryFields(root), !fields.isEmpty,
-    let id = try? windowId(workspace.window, pid)
-  else { return }
-  do {
-    try backgroundKey(53, "\u{1B}", root, workspace.window, id, pid)
-    let deadline = Date().addingTimeInterval(2)
-    while Date() < deadline {
-      settle()
-      if let fresh = try? workspace.root(), (try? queryFields(fresh))?.isEmpty == true {
-        recoverySteps.append("Closed the Search picker left open by the stopped command")
-        return
+// The picker is in use from just before this command opens or reuses it until it
+// is seen closed. Only a picker in use is cleaned up, so one the command never
+// used is left alone and one that cleanup could not close gets no second Escape.
+enum SearchPickerUse { case closed, inUse, leftOpen }
+var searchPicker = SearchPickerUse.closed
+enum LeftoverPicker: Equatable {
+  case absent, closed
+  case mayBeOpen(String)
+}
+/// `isOpen` returns nil when Slack cannot be read. A held key or button that
+/// stopped the command refuses this Escape too, so it gets two seconds to be
+/// released. That refusal posts nothing, so only it is tried again.
+func closeLeftoverPicker(
+  now: () -> Date = { Date() }, interrupted: () -> Bool, isOpen: () -> Bool?,
+  escape: () throws -> Void, wait: (TimeInterval) -> Void
+) -> LeftoverPicker {
+  guard let open = isOpen() else { return .mayBeOpen("Slack could not be read") }
+  if !open { return .absent }
+  let release = now().addingTimeInterval(2)
+  var posted = false
+  while !posted {
+    do {
+      try escape()
+      posted = true
+    } catch let error {
+      guard error is HeldInputFailure, now() < release, !interrupted() else {
+        return isOpen() == false ? .absent : .mayBeOpen(String(describing: error))
       }
+      wait(0.1)
     }
-    recoverySteps.append("Search picker may still be open after the stopped command")
-  } catch {
-    recoverySteps.append("Search picker could not be closed after the stopped command")
   }
+  let deadline = now().addingTimeInterval(2)
+  while now() < deadline {
+    wait(0.4)
+    if isOpen() == false { return .closed }
+  }
+  return .mayBeOpen("Escape did not close it within two seconds")
+}
+func closingPickerOnFailure<T>(
+  cleanUp: () -> LeftoverPicker, _ body: () throws -> T
+) throws -> T {
+  do {
+    let value = try body()
+    searchPicker = .closed
+    return value
+  } catch {
+    guard searchPicker == .inUse else { throw error }
+    switch cleanUp() {
+    case .absent: searchPicker = .closed
+    case .closed:
+      searchPicker = .closed
+      recoverySteps.append("Closed the Search picker left open by the stopped command")
+    case .mayBeOpen(let reason):
+      searchPicker = .leftOpen
+      recoverySteps.append("Search picker may still be open after the stopped command: \(reason)")
+    }
+    throw error
+  }
+}
+func closingPickerOnFailure<T>(
+  _ workspace: Workspace, _ pid: pid_t, _ body: () throws -> T
+) throws -> T {
+  try closingPickerOnFailure(
+    cleanUp: {
+      closeLeftoverPicker(
+        interrupted: { interrupted },
+        isOpen: { (try? queryFields(workspace.root())).map { !$0.isEmpty } },
+        escape: {
+          try requireNoHeldInput("Escape")
+          try backgroundKey(
+            53, "\u{1B}", workspace.root(), workspace.window, windowId(workspace.window, pid), pid)
+        },
+        wait: { settle($0) })
+    }, body)
 }
 func search(
   _ query: String, _ workspace: Workspace, _ running: NSRunningApplication,
   kind: Destination = .search, inputDeadline: Date? = nil, resultQuery: String? = nil
 ) throws -> [String: Any] {
-  do {
-    return try searchOrNavigate(
+  try closingPickerOnFailure(workspace, running.processIdentifier) {
+    try searchOrNavigate(
       query, workspace, running, kind: kind, inputDeadline: inputDeadline,
       resultQuery: resultQuery)
-  } catch {
-    closeLeftoverPicker(workspace, running.processIdentifier)
-    throw error
   }
 }
 func searchOrNavigate(
@@ -1438,12 +1492,14 @@ func searchOrNavigate(
   }
   let window = workspace.window
   let id = try windowId(window, running.processIdentifier)
-  if try queryFields(root).isEmpty {
+  searchPicker = try queryFields(root).isEmpty ? .closed : .inUse
+  if searchPicker == .closed {
     try requireNoModal(workspace.window)
     let buttons = try tree(root).filter(searchButton)
     try require(buttons.count == 1, "Search button ambiguous")
     try sampleDesktop("before-open-search")
     try requireGroupLookupBudget(groupDeadline)
+    searchPicker = .inUse
     _ = try activate(
       buttons[0].element, workspace, window: id, what: "Search", inputDeadline: groupDeadline
     ) { try !queryFields(workspace.root()).isEmpty }
@@ -5643,6 +5699,7 @@ func navigateMediaSourceConversation(
     let buttons = try tree(root).filter(searchButton)
     try require(buttons.count == 1, "Source lookup Search button is ambiguous")
     try sampleDesktop("before-source-id-search")
+    searchPicker = .inUse
     _ = try finalWindowInput(
       window, currentWindow: { try windowId(workspace.window, workspace.pid) },
       noModal: { try requireNoModal(workspace.window) },
@@ -5801,6 +5858,7 @@ func searchMediaSource(
   try require(headers.count == 1, "Source conversation Search owner is unavailable or ambiguous")
   try requireNoModal(workspace.window)
   try sampleDesktop("before-source-scoped-search")
+  searchPicker = .inUse
   try finalWindowInput(
     window, currentWindow: { try windowId(workspace.window, workspace.pid) },
     noModal: { try requireNoModal(workspace.window) },
@@ -8044,7 +8102,9 @@ func saveMedia(_ requested: String, _ workspace: Workspace) throws -> Int {
         "query": NSNull(), "pages": 0, "matchedMessageRef": NSNull(), "complete": false,
       ]
       sourceAttempted = true
-      try navigateMediaSourceConversation(source, workspace, running, sourceDeadline)
+      try closingPickerOnFailure(workspace, running.processIdentifier) {
+        try navigateMediaSourceConversation(source, workspace, running, sourceDeadline)
+      }
       sourceAccepted = true
       func recapture() throws -> Bool {
         try requireGroupLookupBudget(sourceDeadline)
@@ -8062,7 +8122,9 @@ func saveMedia(_ requested: String, _ workspace: Workspace) throws -> Int {
       }
       var found = try recapture()
       if !found {
-        let query = try searchMediaSource(source, workspace, running, sourceDeadline)
+        let query = try closingPickerOnFailure(workspace, running.processIdentifier) {
+          try searchMediaSource(source, workspace, running, sourceDeadline)
+        }
         sourceNavigation = [
           "route": "conversation-search", "conversationId": source.message.conversationId,
           "query": query, "pages": 0, "matchedMessageRef": NSNull(), "complete": false,
@@ -10237,12 +10299,8 @@ func prepareDMSearch(_ workspace: Workspace, _ running: NSRunningApplication, _ 
     try require(
       try windowId(workspace.window, workspace.pid) == window,
       "Slack window changed; paste withheld")
-    try require(
-      CGPreflightPostEventAccess()
-        && CGEventSource.flagsState(.combinedSessionState).intersection([
-          .maskCommand, .maskControl, .maskAlternate, .maskShift,
-        ]).isEmpty && NSEvent.pressedMouseButtons == 0,
-      "Input unavailable or physical input held; paste withheld")
+    try require(CGPreflightPostEventAccess(), "Post-event access unavailable; paste withheld")
+    try requireNoHeldInput("paste")
     try sampleDesktop("before-dms-query-paste")
   }
   func event(_ type: NSEvent.EventType) -> CGEvent? {
@@ -10803,6 +10861,8 @@ func ensureDMHub(_ workspace: Workspace, _ running: NSRunningApplication) throws
     try require(try queryFields(root).isEmpty, "Query overlay remains open; DMs input withheld")
     recoverySteps.append("Closed existing Search picker before listing DMs")
   }
+  // The direct DMs lookup continues from here after a failed picker lookup.
+  searchPicker = .closed
   if let url = attr(root, kAXURLAttribute) as? URL, dmHubURL(url) {
     let tabs = try tree(root).filter(dmHubTabID)
     try require(
@@ -11785,11 +11845,7 @@ do {
       },
       foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 },
       interrupted: { interrupted },
-      physicalInputIdle: {
-        CGEventSource.flagsState(.combinedSessionState).intersection([
-          .maskCommand, .maskControl, .maskAlternate, .maskShift,
-        ]).isEmpty && NSEvent.pressedMouseButtons == 0
-      },
+      heldInput: { heldInput() },
       activate: { running.activate(options: []) },
       wait: { axPause(until: Date().addingTimeInterval(0.1)) })
     try sampleDesktop("foreground-ready")

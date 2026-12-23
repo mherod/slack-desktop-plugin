@@ -262,11 +262,11 @@ for query in ["--interaction=foreground", "--interaction=background", "--interac
 func exerciseForeground(
   _ session: ForegroundInteraction, original: pid_t = 11,
   current: @escaping () -> pid_t, verify: () throws -> Void = {},
-  interrupted: () -> Bool = { false }, idle: () -> Bool = { true },
+  interrupted: () -> Bool = { false }, held: () -> [String] = { [] },
   activate: () -> Bool, wait: () -> Void = {}
 ) throws {
   try session.start(pid: 22, originalForeground: original, verify: verify,
-    foreground: current, interrupted: interrupted, physicalInputIdle: idle,
+    foreground: current, interrupted: interrupted, heldInput: held,
     activate: activate, wait: wait)
 }
 do {
@@ -303,7 +303,7 @@ for reason in ["identity", "interrupted", "physical", "changed-foreground", "mis
     try exerciseForeground(session, original: reason == "missing-foreground" ? 0 : 11,
       current: { reason == "changed-foreground" ? 33 : reason == "missing-foreground" ? 0 : 11 },
       verify: { if reason == "identity" { throw Failure(description: "pinned identity changed") } },
-      interrupted: { reason == "interrupted" }, idle: { reason != "physical" },
+      interrupted: { reason == "interrupted" }, held: { reason == "physical" ? ["Shift"] : [] },
       activate: { activations += 1; return true })
     fatalError("unsafe activation accepted")
   } catch {
@@ -5707,19 +5707,86 @@ check(composerDescriptionMatches("Message to general",name:"general",thread:fals
 check(composerDescriptionMatches("Reply to thread in general",name:nil,thread:true) && !composerDescriptionMatches("Reply to thread in ",name:nil,thread:true) && !composerDescriptionMatches("Message to general",name:"general",thread:true),"thread composer label uses the observed reply shape")
 check(threadBroadcastIdentifier("C1","1700000000.000001") == "p-thread_footer__broadcast_checkbox--C1-1700000000.000001--Thread","thread composer binding uses the exact conversation and root")
 check(validComposeText("line one\nline two") && !validComposeText("  \n ") && !validComposeText("bell\u{07}") && !validComposeText(String(repeating:"a",count:4001)),"message text is non-empty, bounded and free of controls other than newlines")
+// Held input: only the hardware tables count, and the stop names what is down.
+do {
+  let everything: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+  check(heldInput(flags: { $0 == .hidSystemState ? [] : everything }, button: { state, _ in state != .hidSystemState }).isEmpty, "modifiers and buttons posted by software, visible only in the session tables, are not held input")
+  check(heldInput(flags: { $0 == .hidSystemState ? .maskShift : [] }, button: { _, _ in false }) == ["Shift"], "a hardware Shift is held input and is named")
+  check(heldInput(flags: { _ in everything }, button: { _, button in [0, 2].contains(button.rawValue) }) == ["Command", "Control", "Option", "Shift", "mouse button 1", "mouse button 3"], "every held modifier and mouse button is named")
+  check(heldInput(flags: { _ in [.maskAlphaShift, .maskSecondaryFn, .maskNumericPad] }, button: { _, _ in false }).isEmpty, "Caps Lock and Fn never withhold input")
+  do { try requireNoHeldInput("paste", held: []); check(true, "no held input permits the key") }
+  do { try requireNoHeldInput("paste", held: ["Shift", "mouse button 1"]); fatalError("held input accepted") }
+  catch { check(String(describing: error) == "Physical input held (Shift, mouse button 1); paste withheld", "a held-input stop names each held key and button") }
+}
+// Leftover Search picker: one Escape, retried only while a held key refuses it.
+do {
+  func cleanup(open: @escaping (Int) -> Bool?, cancelled: Bool = false, escape: @escaping (TimeInterval) throws -> Void) -> (LeftoverPicker, attempts: Int, posted: Int, elapsed: TimeInterval) {
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    var elapsed: TimeInterval = 0
+    var attempts = 0
+    var posted = 0
+    let outcome = closeLeftoverPicker(
+      now: { start.addingTimeInterval(elapsed) }, interrupted: { cancelled }, isOpen: { open(posted) },
+      escape: { attempts += 1; try escape(elapsed); posted += 1 }, wait: { elapsed += $0 })
+    return (outcome, attempts, posted, elapsed)
+  }
+  let held = HeldInputFailure(held: ["Shift"], withheld: "Escape")
+  let closed = cleanup(open: { $0 == 0 }, escape: { _ in })
+  check(closed.0 == .closed && closed.attempts == 1, "an open picker is closed with one Escape")
+  let absent = cleanup(open: { _ in false }, escape: { _ in })
+  check(absent.0 == .absent && absent.attempts == 0, "no Escape is sent when the picker is already closed")
+  let released = cleanup(open: { $0 == 0 }, escape: { if $0 < 0.5 { throw held } })
+  check(released.0 == .closed && released.attempts > 1 && released.posted == 1, "a key released within two seconds no longer strands the picker, and Escape is posted once")
+  let stuck = cleanup(open: { _ in true }, escape: { _ in throw held })
+  check(stuck.0 == .mayBeOpen("Physical input held (Shift); Escape withheld") && stuck.posted == 0 && stuck.elapsed < 3, "a key that stays held is never overridden, and the picker is reported as possibly open")
+  let cancelled = cleanup(open: { _ in true }, cancelled: true, escape: { _ in throw held })
+  check(cancelled.0 == .mayBeOpen("Physical input held (Shift); Escape withheld") && cancelled.attempts == 1, "cancellation ends the wait for release")
+  let refused = cleanup(open: { _ in true }, escape: { _ in throw Failure(description: "Slack window changed; input withheld") })
+  check(refused.0 == .mayBeOpen("Slack window changed; input withheld") && refused.attempts == 1, "any other refusal is reported without another try")
+  let ignored = cleanup(open: { _ in true }, escape: { _ in })
+  check(ignored.0 == .mayBeOpen("Escape did not close it within two seconds") && ignored.posted == 1, "an ignored Escape is not repeated")
+  let unreadable = cleanup(open: { _ in nil }, escape: { _ in })
+  check(unreadable.0 == .mayBeOpen("Slack could not be read") && unreadable.attempts == 0, "an unreadable picker is reported as possibly open")
+  func stop(using use: SearchPickerUse, _ outcome: LeftoverPicker) -> (cleanups: Int, notes: [String], left: SearchPickerUse) {
+    var cleanups = 0
+    recoverySteps = []
+    searchPicker = .closed
+    // A media source search calls the ordinary search, so failures pass two wrappers.
+    do {
+      try closingPickerOnFailure(cleanUp: { cleanups += 1; return outcome }) {
+        try closingPickerOnFailure(cleanUp: { cleanups += 1; return outcome }) {
+          searchPicker = use
+          throw Failure(description: "stopped")
+        }
+      }
+      fatalError("the original stop was swallowed")
+    } catch { check(String(describing: error) == "stopped", "cleanup never replaces the original stop") }
+    defer { recoverySteps = []; searchPicker = .closed }
+    return (cleanups, recoverySteps, searchPicker)
+  }
+  let nested = stop(using: .inUse, .mayBeOpen("Slack could not be read"))
+  check(nested.cleanups == 1 && nested.notes.count == 1 && nested.left == .leftOpen, "a nested failure cleans up once and stays reported as possibly open")
+  let tidied = stop(using: .inUse, .closed)
+  check(tidied.cleanups == 1 && tidied.notes == ["Closed the Search picker left open by the stopped command"] && tidied.left == .closed, "a picker closed by cleanup is no longer reported as open")
+  let unused = stop(using: .closed, .closed)
+  check(unused.cleanups == 0 && unused.notes.isEmpty && unused.left == .closed, "a picker the command never used is left alone")
+  searchPicker = .inUse
+  let value = try closingPickerOnFailure(cleanUp: { fatalError("cleanup after success") }) { 7 }
+  check(value == 7 && searchPicker == .closed, "a completed command leaves no picker to report")
+}
 // Activation fallback: Return is posted only to the exact focused navigation control.
 do {
-  let clean = FocusReturnEvidence(targetFocused: true, otherFocusedEditable: false, queryOpen: false, windowMatches: true, alreadyOpened: false, inputHeld: false)
+  let clean = FocusReturnEvidence(targetFocused: true, otherFocusedEditable: false, queryOpen: false, windowMatches: true, alreadyOpened: false, heldInput: [])
   func with(_ change: (inout [Bool]) -> Void) -> FocusReturnEvidence {
-    var v = [clean.targetFocused, clean.otherFocusedEditable, clean.queryOpen, clean.windowMatches, clean.alreadyOpened, clean.inputHeld]
+    var v = [clean.targetFocused, clean.otherFocusedEditable, clean.queryOpen, clean.windowMatches, clean.alreadyOpened, !clean.heldInput.isEmpty]
     change(&v)
-    return FocusReturnEvidence(targetFocused: v[0], otherFocusedEditable: v[1], queryOpen: v[2], windowMatches: v[3], alreadyOpened: v[4], inputHeld: v[5])
+    return FocusReturnEvidence(targetFocused: v[0], otherFocusedEditable: v[1], queryOpen: v[2], windowMatches: v[3], alreadyOpened: v[4], heldInput: v[5] ? ["Shift"] : [])
   }
   check(focusReturnBlocker(clean) == nil, "a focused target in the same window with no editor or picker may receive one Return")
   check(focusReturnBlocker(with { $0[4] = true; $0[0] = false; $0[1] = true }) == nil, "a late AXPress result needs no Return and is never followed by one")
   check(focusReturnBlocker(with { $0[1] = true })?.contains("composer") == true && focusReturnBlocker(with { $0[1] = true; $0[0] = false })?.contains("composer") == true, "a focused composer or text field always withholds Return so no draft is sent")
   check(focusReturnBlocker(with { $0[0] = false }) == "Control did not take focus; Return withheld", "an unfocused target withholds Return")
-  check(focusReturnBlocker(with { $0[2] = true })?.contains("Search picker") == true && focusReturnBlocker(with { $0[3] = false })?.contains("window changed") == true && focusReturnBlocker(with { $0[5] = true }) == "Physical input held; input withheld", "an open picker, changed window or held physical input withholds Return")
+  check(focusReturnBlocker(with { $0[2] = true })?.contains("Search picker") == true && focusReturnBlocker(with { $0[3] = false })?.contains("window changed") == true && focusReturnBlocker(with { $0[5] = true }) == "Physical input held (Shift); input withheld", "an open picker, changed window or held physical input withholds Return")
   check(editableFocus("AXTextArea", ["ql-editor", "ql-blank"]) && editableFocus("AXComboBox", []) && editableFocus("AXTextField", []) && editableFocus("AXGroup", ["ql-editor"]), "composers, query boxes and text fields count as editable focus")
   check(!editableFocus("AXButton", ["c-button-unstyled", "p-top_nav__search"]) && !editableFocus("AXRow", ["p-channel_sidebar__static_list__item"]) && !editableFocus("AXRadioButton", ["p-tab_rail__button"]), "the Search button, sidebar rows and tab buttons are activation targets, not editors")
   check(ActivationMethod.press.rawValue == "AXPress" && ActivationMethod.focusReturn.rawValue == "focus+Return", "activation receipts name the method used")
@@ -5775,6 +5842,14 @@ try checkDMQueryClipboard()
 print("Passed \(count) native Slack guard checks")
 `;
 
+test('held input is read in one place, from the hardware tables only', async () => {
+  const { sources } = await captureNativeBundle(SLACK_NATIVE_BUNDLE);
+  const swift = sources.map((member) => Buffer.from(member.base64, 'base64').toString('utf8')).join('\n');
+  expect(swift.match(/CGEventSource\.flagsState\(/g)).toHaveLength(1);
+  expect(swift.match(/CGEventSource\.buttonState\(/g)).toHaveLength(1);
+  expect(swift).not.toMatch(/combinedSessionState|pressedMouseButtons/);
+});
+
 (process.platform === 'darwin' ? test : test.skip)(
   'native Slack guards validate identity, query state and isolated clipboard preservation without Slack access',
   async () => {
@@ -5789,7 +5864,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6517 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6538 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });

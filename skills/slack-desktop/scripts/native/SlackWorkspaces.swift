@@ -895,11 +895,7 @@ func workspaceSelectorEscape(
         },
         input: {
           try requireWorkspaceClosePermission(CGPreflightPostEventAccess())
-          try require(
-            CGEventSource.flagsState(.combinedSessionState).intersection([
-              .maskCommand, .maskControl, .maskAlternate, .maskShift,
-            ]).isEmpty && NSEvent.pressedMouseButtons == 0,
-            "Physical input held; workspace selector Escape withheld")
+          try requireNoHeldInput("workspace selector Escape")
           try requireForegroundInput()
         })
     },

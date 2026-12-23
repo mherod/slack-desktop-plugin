@@ -78,6 +78,7 @@ const semanticKeys = new Set([
   'total',
   'members',
   'dialogMayBeOpen',
+  'searchPickerMayBeOpen',
   'people',
   'timestamp',
   'ref',
@@ -2451,11 +2452,14 @@ function renderText(compact) {
   return lines.join('\n\n');
 }
 
-// A window reorder changes the user's desktop, so its note reaches text and
-// JSON for every command instead of staying in the diagnostic receipt.
+// A window reorder or a Search picker left open changes what the user sees, so
+// both reach text and JSON for every command instead of staying in the
+// diagnostic receipt.
 const windowNotePrefix = "Slack's window ";
-function windowNotes(compact, receipt) {
+const pickerNote = "Slack's Search picker may still be open. Close it in Slack before the next command.";
+function desktopNotes(compact, receipt) {
   const found = new Set();
+  let pickerMayBeOpen = false;
   let budget = 2000;
   const visit = (value, depth) => {
     if (!value || typeof value !== 'object' || depth > 5 || budget-- <= 0) return;
@@ -2466,12 +2470,13 @@ function windowNotes(compact, receipt) {
     if (Array.isArray(value.recovery))
       for (const step of value.recovery)
         if (typeof step === 'string' && step.startsWith(windowNotePrefix)) found.add(step);
+    if (value.searchPickerMayBeOpen === true) pickerMayBeOpen = true;
     for (const [key, child] of Object.entries(value))
       if (key !== 'recovery' && key !== 'content' && key !== 'nodes') visit(child, depth + 1);
   };
   visit(compact, 0);
   visit(receipt, 0);
-  return [...found];
+  return { windowNotes: [...found], pickerMayBeOpen };
 }
 
 export function formatOutput(compact, format = 'text', receipt = undefined) {
@@ -2484,14 +2489,15 @@ export function formatOutput(compact, format = 'text', receipt = undefined) {
     throw new Error('Semantic Slack output is unavailable');
   const interaction = compact.interaction ?? receipt?.interaction;
   let semantic = interaction?.mode === 'foreground' ? { ...compact, interaction } : compact;
-  const notes = windowNotes(compact, receipt);
-  if (notes.length) {
+  const { windowNotes, pickerMayBeOpen } = desktopNotes(compact, receipt);
+  if (windowNotes.length) {
     const kept = Array.isArray(compact.recovery) ? compact.recovery : [];
-    semantic = { ...semantic, recovery: [...new Set([...kept, ...notes])] };
+    semantic = { ...semantic, recovery: [...new Set([...kept, ...windowNotes])] };
   }
+  if (pickerMayBeOpen) semantic = { ...semantic, searchPickerMayBeOpen: true };
   if (format === 'json') return JSON.stringify(compactJSON(semantic), null, 2);
   let text = renderText(semantic);
-  for (const note of notes)
+  for (const note of pickerMayBeOpen ? [...windowNotes, pickerNote] : windowNotes)
     if (!text.includes(note)) text += `\n\nNote: ${shortInline(note, 400)}`;
   const selectedWorkspace = scopedWorkspace(semantic);
   if (selectedWorkspace && workspaceScopedCommands.has(semantic.operation))

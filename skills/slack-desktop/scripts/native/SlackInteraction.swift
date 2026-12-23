@@ -28,6 +28,42 @@ func interactionArguments(_ input: [String]) throws -> (InteractionMode, [String
   return (mode, arguments)
 }
 
+// MARK: - Held input
+// No key is posted while the user holds a modifier or mouse button. Only the
+// hardware tables are read: the session tables, and AppKit's pressed-button
+// mask, also count input that other software posts, such as dictation or
+// text-expansion tools. The helper's own keys go to one process and appear in
+// neither table.
+let heldModifiers: [(flag: CGEventFlags, name: String)] = [
+  (.maskCommand, "Command"), (.maskControl, "Control"), (.maskAlternate, "Option"),
+  (.maskShift, "Shift"),
+]
+func heldInput(
+  flags: (CGEventSourceStateID) -> CGEventFlags = { CGEventSource.flagsState($0) },
+  button: (CGEventSourceStateID, CGMouseButton) -> Bool = {
+    CGEventSource.buttonState($0, button: $1)
+  }
+) -> [String] {
+  let down = flags(.hidSystemState)
+  return heldModifiers.filter { down.contains($0.flag) }.map { $0.name }
+    + (UInt32(0)..<32).compactMap { index in
+      guard let candidate = CGMouseButton(rawValue: index), button(.hidSystemState, candidate)
+      else { return nil }
+      return "mouse button \(index + 1)"
+    }
+}
+/// Thrown before anything is posted, so the same input may be tried again.
+struct HeldInputFailure: Error, CustomStringConvertible {
+  let held: [String]
+  let withheld: String
+  var description: String {
+    "Physical input held (\(held.joined(separator: ", "))); \(withheld) withheld"
+  }
+}
+func requireNoHeldInput(_ withheld: String, held: [String] = heldInput()) throws {
+  if !held.isEmpty { throw HeldInputFailure(held: held, withheld: withheld) }
+}
+
 // Foreground is a one-command capability. Failed commands are never replayed,
 // and relinquished foreground ownership can never be reacquired.
 final class ForegroundInteraction {
@@ -55,7 +91,7 @@ final class ForegroundInteraction {
   }
   func start(
     pid: pid_t, originalForeground: pid_t, verify: () throws -> Void,
-    foreground: () -> pid_t, interrupted: () -> Bool, physicalInputIdle: () -> Bool,
+    foreground: () -> pid_t, interrupted: () -> Bool, heldInput: () -> [String],
     activate: () -> Bool, wait: () -> Void
   ) throws {
     try require(state == "not-started", "Foreground activation cannot be repeated")
@@ -67,7 +103,7 @@ final class ForegroundInteraction {
       try require(
         pid > 0 && originalForeground > 0 && foreground() == originalForeground,
         "Foreground application changed before activation; no activation requested")
-      try require(physicalInputIdle(), "Physical input held; foreground activation withheld")
+      try requireNoHeldInput("foreground activation", held: heldInput())
       try require(!interrupted(), "Interrupted before foreground activation")
       try require(
         foreground() == originalForeground,
@@ -395,10 +431,7 @@ func backgroundKey(
     CGPreflightPostEventAccess(),
     "Post-event access unavailable in this execution context; input withheld. Run read-only permissions through the runner's approved execution context before considering macOS setup; do not replay input automatically"
   )
-  try require(
-    CGEventSource.flagsState(.combinedSessionState).intersection([
-      .maskCommand, .maskControl, .maskAlternate, .maskShift,
-    ]).isEmpty && NSEvent.pressedMouseButtons == 0, "Physical input held; input withheld")
+  try requireNoHeldInput("input")
   if code == 36 {
     let selected = try pickerSuggestions(root).filter {
       (attr($0.element, kAXSelectedAttribute) as? Bool) == true

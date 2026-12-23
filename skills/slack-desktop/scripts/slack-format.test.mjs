@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { formatOutput, parseCLI } from './slack-format.mjs';
 import { normalizeSearchQuery } from './slack-search-query.mjs';
-import { selectRichMessages, selectUnreadConversations } from './slack-output.mjs';
+import { compactOutput, selectRichMessages, selectUnreadConversations } from './slack-output.mjs';
 
 const message = (index) => ({
   id: `message-${index}`,
@@ -4732,6 +4732,44 @@ describe('workspace command parsing and output', () => {
     );
     expect(JSON.parse(formatOutput(compact, 'json', { recovery: [] }))).not.toHaveProperty(
       'recovery'
+    );
+  });
+
+  test('names the held input and reports a Search picker that may still be open', () => {
+    const error = 'Physical input held (Shift, mouse button 1); input withheld';
+    const receipt = { status: 'stopped', error, next: 'Inspect.', searchPickerMayBeOpen: true };
+    const note =
+      "Note: Slack's Search picker may still be open. Close it in Slack before the next command.";
+    const stopped = compactOutput(receipt, 'read-dm');
+    expect(formatOutput(stopped, 'text', receipt)).toBe(
+      `Stopped: ${error}\nNext: Inspect.\n\n${note}`
+    );
+    expect(JSON.parse(formatOutput(stopped, 'json', receipt))).toMatchObject({
+      error,
+      searchPickerMayBeOpen: true,
+    });
+    const ambiguous = {
+      ...receipt,
+      status: 'ambiguous',
+      query: 'Alex',
+      candidates: [],
+      candidateCount: 0,
+      candidatesTruncated: false,
+    };
+    const nested = { status: 'stopped', error, nativeResult: receipt };
+    for (const raw of [ambiguous, nested]) {
+      const compact = compactOutput(raw, 'read-dm');
+      expect(formatOutput(compact, 'text', raw)).toEndWith(note);
+      expect(JSON.parse(formatOutput(compact, 'json', raw)).searchPickerMayBeOpen).toBe(true);
+    }
+    const closed = {
+      ...receipt,
+      searchPickerMayBeOpen: undefined,
+      recovery: ['Closed the Search picker left open by the stopped command'],
+    };
+    expect(formatOutput(stopped, 'text', closed)).toBe(`Stopped: ${error}\nNext: Inspect.`);
+    expect(JSON.parse(formatOutput(stopped, 'json', closed))).not.toHaveProperty(
+      'searchPickerMayBeOpen'
     );
   });
 
