@@ -14,7 +14,7 @@ Paths below are relative to `skills/slack-desktop`.
 
 ### Layout variants
 
-Slack ships different accessibility structures to different clients and workspaces at the same time. Observed pairs: picker options as `AXStaticText` or `AXMenuItem`; the DMs list under `c-scrollbar__hider` or directly under `p-recent_page`; the channel outline under `c-scrollbar__hider` or directly under `p-channel_sidebar`; the welcome row with `p-message_pane__foreword__avatars` or `p-new_im_foreword-entity__*` buttons; the workspace switcher as the `p-account_switcher` pop-up or the `p-team_sidebar__teams` rail.
+Slack ships different accessibility structures to different clients and workspaces at the same time. Observed pairs: picker options as `AXStaticText` or `AXMenuItem`; the DMs list under `c-scrollbar__hider` or directly under `p-recent_page`; the channel outline under `c-scrollbar__hider` or directly under `p-channel_sidebar`; the welcome row with `p-message_pane__foreword__avatars` or `p-new_im_foreword-entity__*` buttons; the workspace switcher as the `p-account_switcher` pop-up or the `p-team_sidebar__teams` rail; that pop-up beside its tab-rail button or in a page-level `ReactModalPortal` that hides the button, Search and workspace wrapper while open.
 
 - **DO** add each newly observed structure as an additional accepted shape beside the existing one. **DON'T** replace the old shape; another client still uses it.
 - **DO** keep the ownership and identity checks around the relaxed shape (parent chain, canonical IDs, current markers). Accept a known alternative, never an arbitrary one.
