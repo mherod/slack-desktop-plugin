@@ -296,8 +296,24 @@ func workspaceGroupLeaf(_ element: AXUIElement, _ expectedClasses: [String]) thr
   try require(children.count == 1, "Workspace label is missing or duplicated")
   return try workspaceLeaf(children[0])
 }
-func workspaceChecked(_ classes: [String], _ value: String?) throws -> Bool {
-  let base = ["c-button-unstyled", "p-team_switcher_menu__item", "c-menu_item__button"]
+// Slack serves two pop-up menu layouts to different clients at the same time.
+// tabRail: the menu is a sibling of its button inside the workspace tab rail.
+// overlay: the menu is in a page-level portal, and the button, Search and the
+// workspace wrapper are hidden until it closes.
+// A menu is checked entirely against one layout; mixed shapes are refused.
+enum WorkspaceMenuLayout: CaseIterable {
+  case tabRail, overlay
+  var shortcutClass: String {
+    self == .tabRail ? "accountSwitcherRowShortcut__oUmCT" : "oUmCTz"
+  }
+}
+func workspaceChecked(
+  _ classes: [String], _ value: String?, _ layout: WorkspaceMenuLayout = .tabRail
+) throws -> Bool {
+  var base: [String] = ["c-button-unstyled", "p-team_switcher_menu__item", "c-menu_item__button"]
+  if layout == .overlay {
+    base += ["c-menu_item__button--checkable", "c-menu_item__button--radio"]
+  }
   let checked = classes.contains("c-menu_item__button--checked")
   let expected =
     base + (checked ? ["c-menu_item__button--checked"] : [])
@@ -310,12 +326,10 @@ func workspaceChecked(_ classes: [String], _ value: String?) throws -> Bool {
 // This terminal row is verified only as inventory, never selected.
 func workspaceAdditionMatches(
   _ nodeRole: String, _ names: [String], _ name: String, _ value: String?,
-  index: Int, count: Int, enabled: Bool, hasURL: Bool
+  index: Int, count: Int, enabled: Bool, hasURL: Bool, _ layout: WorkspaceMenuLayout = .tabRail
 ) -> Bool {
-  let base = [
-    "c-button-unstyled", "p-team_switcher_menu__item", "p-team_switcher_menu__item--add",
-    "c-menu_item__button",
-  ]
+  var base: [String] = ["c-button-unstyled", "p-team_switcher_menu__item", "c-menu_item__button"]
+  if layout == .tabRail { base.append("p-team_switcher_menu__item--add") }
   let expected =
     base + (names.contains("c-button--focus-visible") ? ["c-button--focus-visible"] : [])
   return nodeRole == "AXMenuItem" && enabled && !hasURL
@@ -323,11 +337,56 @@ func workspaceAdditionMatches(
     && (2...65).contains(count) && index == count - 1
     && name == "Add a workspace" && value == ""
 }
+// The overlay marks its addition row by position, label and body only.
+func workspaceAdditionExpected(
+  _ names: [String], index: Int, count: Int, _ layout: WorkspaceMenuLayout
+) -> Bool {
+  layout == .tabRail ? names.contains("p-team_switcher_menu__item--add") : index == count - 1
+}
+// A signed-out workspace opens a submenu instead of switching. It is verified
+// as inventory and left out of the rows, so it is never listed or selected.
+func workspaceSignedOutExpected(_ names: [String], _ layout: WorkspaceMenuLayout) -> Bool {
+  layout == .overlay && names.contains("c-menu_item__button--with_submenu")
+}
+func workspaceSignedOutMatches(
+  _ names: [String], _ itemLabel: String, _ value: String?, name: String, domain: String,
+  index: Int
+) -> Bool {
+  var expected: [String] = [
+    "c-button-unstyled", "p-team_switcher_menu__item", "c-menu_item__button",
+    "c-menu_item__button--with_submenu",
+  ]
+  if names.contains("c-button--focus-visible") { expected.append("c-button--focus-visible") }
+  let expectedLabel: String = [name, domain, "⌘\(index + 1)"].joined(separator: " ")
+  guard names.count == expected.count, Set(names) == Set(expected) else { return false }
+  guard validWorkspaceName(name), validWorkspaceDomain(domain) else { return false }
+  return value == "" && itemLabel == expectedLabel
+}
+struct WorkspaceMenu {
+  let layout: WorkspaceMenuLayout
+  // Nil in the overlay layout, which hides the button while its menu is open.
+  let control: AXUIElement?
+  let element: AXUIElement
+}
 struct WorkspaceSelector {
-  let control: AXUIElement
+  let layout: WorkspaceMenuLayout
+  let control: AXUIElement?
   let menu: AXUIElement
   let rows: [WorkspaceRow]
   let elements: [AXUIElement]
+}
+// The tab rail must keep showing the same button. The overlay hides it, so there
+// ownership is the menu's absence before the press plus the same retained menu.
+func workspaceControlMatches(
+  _ layout: WorkspaceMenuLayout, _ observed: AXUIElement?, _ retained: AXUIElement?
+) -> Bool {
+  guard layout == .tabRail else { return observed == nil }
+  guard let observed, let retained else { return false }
+  return CFEqual(observed, retained)
+}
+func workspaceSelectorMatches(_ fresh: WorkspaceSelector, _ retained: WorkspaceSelector) -> Bool {
+  fresh.layout == retained.layout && CFEqual(fresh.menu, retained.menu)
+    && workspaceControlMatches(retained.layout, fresh.control, retained.control)
 }
 func workspaceView(_ workspace: Workspace) throws -> WorkspaceView {
   try workspaceView(in: workspace.root(), window: workspace.window, pid: workspace.pid)
@@ -335,11 +394,20 @@ func workspaceView(_ workspace: Workspace) throws -> WorkspaceView {
 func workspaceView(in root: AXUIElement, window: AXUIElement, pid: pid_t) throws -> WorkspaceView {
   let nodes = try tree(root)
   let wrappers = nodes.filter { classes($0.element).contains("p-client_workspace_wrapper") }
-  try require(
-    wrappers.count == 1 && role(wrappers[0].element) == "AXGroup"
-      && classes(wrappers[0].element) == ["p-client_workspace_wrapper"],
-    "Current workspace name is unavailable or ambiguous")
-  let name = label(wrappers[0].element)
+  let name: String
+  if wrappers.isEmpty, let menu = try workspaceOverlayMenu(in: root) {
+    // The open overlay hides the wrapper, so its one checked row names the
+    // workspace. Callers compare this with the view observed before opening.
+    let current = try workspaceMenuRows(menu, .overlay).rows.filter { $0.current }
+    try require(current.count == 1, "Current workspace name is unavailable or ambiguous")
+    name = current[0].name
+  } else {
+    try require(
+      wrappers.count == 1 && role(wrappers[0].element) == "AXGroup"
+        && classes(wrappers[0].element) == ["p-client_workspace_wrapper"],
+      "Current workspace name is unavailable or ambiguous")
+    name = label(wrappers[0].element)
+  }
   try require(validWorkspaceName(name), "Current workspace name is invalid")
   guard let url = attr(root, kAXURLAttribute) as? URL else {
     throw Failure(description: "Current workspace URL is unavailable")
@@ -467,19 +535,29 @@ func workspaceSelector(_ workspace: Workspace) throws -> WorkspaceSelector? {
   let root = try workspace.root()
   // With only a rail there is no pop-up selector that could be open.
   if !(try workspacePopupPresent(in: root)), try workspaceRail(workspace) != nil { return nil }
-  guard let (control, menu) = try workspacePopupMenu(in: root) else { return nil }
+  guard let menu = try workspaceOpenMenu(in: root) else { return nil }
+  let (rows, elements) = try workspaceMenuRows(menu.element, menu.layout)
+  let view = try workspaceView(in: root, window: workspace.window, pid: workspace.pid)
+  try validateWorkspaceRows(rows, view.name)
+  return WorkspaceSelector(
+    layout: menu.layout, control: menu.control, menu: menu.element, rows: rows, elements: elements)
+}
+func workspaceMenuRows(_ menu: AXUIElement, _ layout: WorkspaceMenuLayout) throws
+  -> (rows: [WorkspaceRow], elements: [AXUIElement])
+{
   let items = try workspaceChildren(menu)
   try require(items.count >= 2 && items.count <= 65, "Workspace selector inventory exceeds bounds")
   var rows: [WorkspaceRow] = []
   var elements: [AXUIElement] = []
+  var signedOutCount = 0
   for (index, item) in items.enumerated() {
     let itemClasses = classes(item)
-    if itemClasses.contains("p-team_switcher_menu__item--add") {
+    if workspaceAdditionExpected(itemClasses, index: index, count: items.count, layout) {
       try require(
         workspaceAdditionMatches(
           role(item), itemClasses, label(item), scalarValue(item), index: index, count: items.count,
           enabled: attr(item, kAXEnabledAttribute) as? Bool == true,
-          hasURL: attr(item, kAXURLAttribute) != nil),
+          hasURL: attr(item, kAXURLAttribute) != nil, layout),
         "Unsupported workspace addition control")
       let body = try workspaceChildren(item)
       try require(body.count == 1, "Unsupported workspace addition structure")
@@ -490,7 +568,9 @@ func workspaceSelector(_ workspace: Workspace) throws -> WorkspaceSelector? {
         "Unsupported workspace addition label")
       continue
     }
-    let checked = try workspaceChecked(itemClasses, scalarValue(item))
+    let signedOut = workspaceSignedOutExpected(itemClasses, layout)
+    let checked =
+      signedOut ? false : try workspaceChecked(itemClasses, scalarValue(item), layout)
     try workspaceShape(item, "AXMenuItem", itemClasses)
     try require(
       string(item, "AXDOMIdentifier").range(
@@ -507,34 +587,109 @@ func workspaceSelector(_ workspace: Workspace) throws -> WorkspaceSelector? {
       ["p-account_switcher__row_tile_and_unreads"]
         + (checked ? ["p-account_switcher__row--focused_team"] : []))
     let tile = try workspaceChildren(parts[0])
-    try require(tile.count <= 1, "Workspace tile contains unsupported content")
+    try require(
+      signedOut ? tile.count == 1 : tile.count <= 1, "Workspace tile contains unsupported content")
     if let badge = tile.first {
-      try workspaceShape(badge, "AXGroup", ["p-account_switcher__row_unread_counts"])
+      try workspaceShape(
+        badge, "AXGroup",
+        [
+          signedOut
+            ? "p-account_switcher__signed_out_badge" : "p-account_switcher__row_unread_counts"
+        ])
       try require(
-        try workspaceChildren(badge).isEmpty, "Workspace unread count has unsupported descendants")
+        try workspaceChildren(badge).isEmpty, "Workspace tile badge has unsupported descendants")
     }
     let name = try workspaceGroupLeaf(
       parts[1], ["p-account_switcher__row_name", "p-account_switcher_peeks-card__title"])
     let domain = try workspaceGroupLeaf(
       parts[2], ["p-account_switcher__row_url", "p-account_switcher_peeks-card__subtitle"])
+    let labelMatches: Bool =
+      signedOut
+      ? workspaceSignedOutMatches(
+        itemClasses, label(item), scalarValue(item), name: name, domain: domain, index: index)
+      : label(item) == name
     try require(
       string(parts[1], "AXDOMIdentifier") == "account_switcher__team-name-\(index)"
-        && label(item) == name,
+        && labelMatches,
       "Workspace name or row identity disagrees")
     try require(
       string(parts[3], "AXDOMIdentifier") == "account_switcher__team-shortcut-\(index)",
       "Workspace shortcut belongs to another row")
     try require(
-      try workspaceGroupLeaf(parts[3], ["accountSwitcherRowShortcut__oUmCT"]) == "⌘\(index + 1)",
+      try workspaceGroupLeaf(parts[3], [layout.shortcutClass]) == "⌘\(index + 1)",
       "Workspace shortcut shape is unsupported")
+    if signedOut {
+      signedOutCount += 1
+      continue
+    }
     rows.append(WorkspaceRow(name: name, domain: domain, current: checked))
     elements.append(item)
   }
   try require(
-    rows.count == items.count - 1, "Workspace selector has no unique terminal addition control")
-  let view = try workspaceView(in: root, window: workspace.window, pid: workspace.pid)
-  try validateWorkspaceRows(rows, view.name)
-  return WorkspaceSelector(control: control, menu: menu, rows: rows, elements: elements)
+    rows.count + signedOutCount == items.count - 1,
+    "Workspace selector has no unique terminal addition control")
+  return (rows, elements)
+}
+// Nil means no menu is open in either layout. The button is required unless the
+// overlay is hiding it, so a client with neither still reports that failure.
+func workspaceOpenMenu(in root: AXUIElement) throws -> WorkspaceMenu? {
+  if try workspacePopupPresent(in: root), let (control, menu) = try workspacePopupMenu(in: root) {
+    return WorkspaceMenu(layout: .tabRail, control: control, element: menu)
+  }
+  if let menu = try workspaceOverlayMenu(in: root) {
+    return WorkspaceMenu(layout: .overlay, control: nil, element: menu)
+  }
+  _ = try workspaceControl(in: root)
+  return nil
+}
+// Every level from the page's direct child to the menu, outermost first.
+let workspaceOverlayShapes: [(role: String, classes: [String])] = [
+  ("AXGroup", ["ReactModalPortal"]),
+  (
+    "AXGroup",
+    [
+      "ReactModal__Overlay", "ReactModal__Overlay--after-open", "p-peek_trigger__overlay",
+      "p-peek_trigger__overlay--clickable", "c-popover--z_modal",
+    ]
+  ),
+  (
+    "AXGroup",
+    ["ReactModal__Content", "ReactModal__Content--after-open", "popover", "c-popover__content"]
+  ),
+  ("AXMenu", ["c-menu__items", "c-menu__items--glide"]),
+]
+// An incomplete chain is an opening or closing menu, or another popover. It is
+// not the selector; the modal-ownership checks still refuse input around it.
+func workspaceOverlayMenus<T>(
+  _ portals: [T], matches: (T, (role: String, classes: [String])) -> Bool,
+  children: (T) throws -> [T], isWorkspaceRow: (T) -> Bool
+) throws -> [T] {
+  try portals.compactMap { portal -> T? in
+    var node = portal
+    for (level, shape) in workspaceOverlayShapes.enumerated() {
+      if level > 0 {
+        let nested = try children(node)
+        guard nested.count == 1 else { return nil }
+        node = nested[0]
+      }
+      guard matches(node, shape) else { return nil }
+    }
+    return try children(node).contains(where: isWorkspaceRow) ? node : nil
+  }
+}
+func workspaceOverlayOpen(_ workspace: Workspace) throws -> Bool {
+  try workspaceOverlayMenu(in: workspace.root()) != nil
+}
+func workspaceOverlayMenu(in root: AXUIElement) throws -> AXUIElement? {
+  let portals = (attr(root, kAXChildrenAttribute) as? [AXUIElement] ?? []).filter {
+    classes($0) == workspaceOverlayShapes[0].classes
+  }
+  let menus = try workspaceOverlayMenus(
+    portals, matches: { (try? workspaceShape($0, $1.role, $1.classes)) != nil },
+    children: workspaceChildren,
+    isWorkspaceRow: { classes($0).contains("p-team_switcher_menu__item") })
+  try require(menus.count <= 1, "Workspace selector overlay is ambiguous")
+  return menus.first
 }
 func workspacePopupMenu(in root: AXUIElement) throws -> (AXUIElement, AXUIElement)? {
   let (control, owner) = try workspaceControl(in: root)
@@ -600,15 +755,15 @@ func workspaceSelectorClient(
   return try verifiedWorkspaceSelectorClient(candidates) { root in
     retainedClient.map { CFEqual(root, $0) } ?? true
   } verifyPopup: { root in
-    guard try workspacePopupPresent(in: root) else { return false }
+    if !(try workspacePopupPresent(in: root)), try workspaceOverlayMenu(in: root) == nil {
+      return false
+    }
     guard let raw = liveAttr(root, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID()
     else { throw Failure(description: "Workspace selector client has no verified native window") }
     let window = raw as! AXUIElement
     _ = try workspaceView(in: root, window: window, pid: pid)
-    guard let (_, menu) = try workspacePopupMenu(in: root) else {
-      return false
-    }
-    try requireWorkspaceModalOwnership(window, menu)
+    guard let menu = try workspaceOpenMenu(in: root) else { return false }
+    try requireWorkspaceModalOwnership(window, menu.element)
     return true
   }
 }
@@ -649,7 +804,8 @@ func openWorkspaceSelector(
         try workspaceView(workspace) == expected, "Workspace changed while opening selector")
       if let selector = try workspaceSelector(workspace) {
         try require(
-          CFEqual(selector.control, control), "Workspace switcher was replaced while opening")
+          workspaceControlMatches(selector.layout, selector.control, control),
+          "Workspace switcher was replaced while opening")
         try requireWorkspaceModalOwnership(workspace.window, selector.menu)
         return selector
       }
@@ -657,7 +813,12 @@ func openWorkspaceSelector(
       continue
     }
   }
-  throw Failure(description: "Workspace selector did not appear; no automatic retry")
+  // Tells a menu this helper cannot recognize apart from one that never opened.
+  let blocked = (try? workspaceModalBlockers(workspace.window).isEmpty) == false
+  throw Failure(
+    description: blocked
+      ? "Workspace selector opened in an unsupported layout; no automatic retry"
+      : "Workspace selector did not appear; no automatic retry")
 }
 func verifyWorkspaceSelectorClosure(
   _ expected: WorkspaceView, _ observed: WorkspaceView,
@@ -671,10 +832,10 @@ func verifyWorkspaceSelectorClosure(
     "Owned workspace selector changed before close")
 }
 func workspaceSelectorFocusMatches(
-  _ focused: [AXUIElement], control: AXUIElement, menu: AXUIElement, rows: [AXUIElement]
+  _ focused: [AXUIElement], control: AXUIElement?, menu: AXUIElement, rows: [AXUIElement]
 ) -> Bool {
   guard focused.count == 1 else { return false }
-  return CFEqual(focused[0], control) || CFEqual(focused[0], menu)
+  return control.map { CFEqual(focused[0], $0) } == true || CFEqual(focused[0], menu)
     || rows.contains { CFEqual($0, focused[0]) }
 }
 func postWorkspaceEscape(
@@ -723,8 +884,9 @@ func workspaceSelectorEscape(
           }
           try verifyWorkspaceSelectorClosure(
             expected, workspaceView(workspace), selector.rows, fresh.rows,
-            sameControl: CFEqual(fresh.control, selector.control),
-            sameMenu: CFEqual(fresh.menu, selector.menu))
+            sameControl: workspaceControlMatches(
+              selector.layout, fresh.control, selector.control),
+            sameMenu: fresh.layout == selector.layout && CFEqual(fresh.menu, selector.menu))
           let focused = try focusedNodes(workspace.root()).map { $0.element }
           try require(
             workspaceSelectorFocusMatches(
@@ -762,7 +924,13 @@ func closeWorkspaceSelector(
     do {
       try require(
         try workspaceView(workspace) == expected, "Workspace changed while closing selector")
-      if try workspaceSelector(workspace) == nil { return }
+      if try workspaceSelector(workspace) == nil {
+        // A closing overlay stops matching before its menu leaves the page.
+        if selector.layout == .overlay, !(try workspaceModalBlockers(workspace.window).isEmpty) {
+          continue
+        }
+        return
+      }
     } catch is SlackSearchSurfaceUnavailable {
       continue
     }
@@ -971,8 +1139,7 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
               throw Failure(description: "Workspace selector disappeared before selection")
             }
             try require(
-              CFEqual(fresh.control, selector.control) && CFEqual(fresh.menu, selector.menu)
-                && fresh.rows == rowsBefore
+              workspaceSelectorMatches(fresh, selector) && fresh.rows == rowsBefore
                 && CFEqual(fresh.elements[selectedIndex], element),
               "Workspace target changed before selection")
           },
@@ -996,8 +1163,10 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
             try require(
               CFEqual(candidate.window, workspace.window),
               "Workspace switch opened or selected another native window")
+            // The destination's own wrapper must name it, not a lingering overlay.
             if let view = try? workspaceView(candidate),
-              view.name == selected.name && view.contextId != before.contextId
+              view.name == selected.name && view.contextId != before.contextId,
+              (try? workspaceOverlayOpen(candidate)) == false
             {
               destination = candidate
               after = view
@@ -1021,8 +1190,7 @@ func workspaceCommand(_ operation: String, _ requested: String?, _ workspace: Wo
           throw Failure(description: "Workspace selector disappeared during observation")
         }
         try require(
-          CFEqual(fresh.control, selector.control) && CFEqual(fresh.menu, selector.menu)
-            && fresh.rows == rowsBefore,
+          workspaceSelectorMatches(fresh, selector) && fresh.rows == rowsBefore,
           "Workspace selector changed during observation")
         let after = try workspaceView(workspace)
         try require(before == after, "Workspace changed during selector observation")

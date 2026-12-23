@@ -5111,6 +5111,94 @@ do {
 for (classes,value) in [(workspaceBaseClasses,"1" as String?), (workspaceBaseClasses + ["c-menu_item__button--checked"],"0"), (workspaceBaseClasses,nil), (workspaceBaseClasses,"true"), (workspaceBaseClasses + ["p-team_switcher_menu__item--add"],"0"), (workspaceBaseClasses + ["unknown"],"0"), (workspaceBaseClasses + [workspaceBaseClasses[0]],"0")] {
   rejectWorkspace { _ = try workspaceChecked(classes,value) }
 }
+do {
+  // Slack serves the tab-rail and overlay menus to different clients at once.
+  let focus = "c-button--focus-visible", marker = "c-menu_item__button--checked"
+  let radio = ["c-menu_item__button--checkable","c-menu_item__button--radio"]
+  let submenu = "c-menu_item__button--with_submenu", add = "p-team_switcher_menu__item--add"
+  func rowClasses(_ layout: WorkspaceMenuLayout) -> [String] {
+    workspaceBaseClasses + (layout == .overlay ? radio : [])
+  }
+  for layout in WorkspaceMenuLayout.allCases {
+    let other: WorkspaceMenuLayout = layout == .tabRail ? .overlay : .tabRail
+    for styled in [[],[focus]] {
+      let row = styled + rowClasses(layout)
+      check(try workspaceChecked(row,"0",layout) == false, "each layout accepts its own unchecked row")
+      check(try workspaceChecked((row + [marker]).reversed(),"1",layout), "each layout accepts its own checked row")
+      rejectWorkspace { _ = try workspaceChecked(row,"0",other) }
+      rejectWorkspace { _ = try workspaceChecked(row + [marker],"1",other) }
+      rejectWorkspace { _ = try workspaceChecked(row + [marker],"0",layout) }
+      rejectWorkspace { _ = try workspaceChecked(row,"",layout) }
+      let addition = styled + workspaceBaseClasses + (layout == .tabRail ? [add] : [])
+      func adds(_ names: [String], _ label: String = "Add a workspace", _ value: String = "", index: Int = 3, as asked: WorkspaceMenuLayout) -> Bool {
+        workspaceAdditionMatches("AXMenuItem",names,label,value,index:index,count:4,enabled:true,hasURL:false,asked)
+      }
+      check(adds(addition,as:layout), "each layout accepts its own terminal addition row")
+      check(!adds(addition,as:other), "an addition row from the other layout is refused")
+      check(!adds(addition,"Two",as:layout) && !adds(addition,"Add a workspace","0",as:layout) && !adds(addition,index:2,as:layout),"an addition row keeps its label, empty value and terminal position")
+    }
+  }
+  for names in [workspaceBaseClasses+[radio[0]],workspaceBaseClasses+[radio[1]],rowClasses(.overlay)+[submenu],rowClasses(.overlay)+[radio[0]]] {
+    rejectWorkspace { _ = try workspaceChecked(names,"0",.overlay) }
+  }
+  check(workspaceAdditionExpected([add],index:0,count:4,.tabRail) && !workspaceAdditionExpected(workspaceBaseClasses,index:3,count:4,.tabRail), "the tab rail identifies its addition row by class")
+  check(workspaceAdditionExpected(workspaceBaseClasses,index:3,count:4,.overlay) && !workspaceAdditionExpected(workspaceBaseClasses,index:2,count:4,.overlay), "the overlay identifies its addition row by terminal position")
+  check(WorkspaceMenuLayout.tabRail.shortcutClass != WorkspaceMenuLayout.overlay.shortcutClass, "shortcut classes are never shared between layouts")
+
+  let signedOut = [focus] + workspaceBaseClasses + [submenu]
+  check(workspaceSignedOutExpected(signedOut,.overlay) && !workspaceSignedOutExpected(signedOut,.tabRail) && !workspaceSignedOutExpected(rowClasses(.overlay),.overlay), "only an overlay submenu row can be a signed-out workspace")
+  func labeled(_ text: String, _ position: Int = 2) -> String { text + " \u{2318}" + String(position) }
+  func signedOutRow(_ names: [String] = signedOut, _ label: String = labeled("Two two.slack.com"), _ value: String? = "", name: String = "Two", domain: String = "two.slack.com", index: Int = 1) -> Bool {
+    workspaceSignedOutMatches(names,label,value,name:name,domain:domain,index:index)
+  }
+  check(signedOutRow() && signedOutRow(Array(signedOut.dropFirst())), "a signed-out row is recognized with or without focus styling")
+  check(!signedOutRow(signedOut + [marker]) && !signedOutRow(signedOut + radio) && !signedOutRow(workspaceBaseClasses), "a signed-out row cannot carry a current or selectable marker")
+  check(!signedOutRow(signedOut,"Two") && !signedOutRow(signedOut,labeled("Two two.slack.com",3)) && !signedOutRow(signedOut,labeled("Two other.slack.com")), "a signed-out label must be its exact name, domain and position")
+  check(!signedOutRow(signedOut,labeled("Two two.slack.com"),"0") && !signedOutRow(signedOut,labeled("Two two.slack.com"),nil), "a signed-out row has the empty value")
+  check(!signedOutRow(signedOut,labeled("Two two.example.com"),"",domain:"two.example.com"), "a signed-out row still needs a canonical Slack domain")
+
+  final class MenuNode {
+    let role: String, classes: [String], children: [MenuNode]
+    init(_ role: String, _ classes: [String], _ children: [MenuNode] = []) { self.role = role; self.classes = classes; self.children = children }
+  }
+  let menuRow = MenuNode("AXMenuItem",rowClasses(.overlay))
+  func overlay(_ shapes: [(role: String, classes: [String])] = workspaceOverlayShapes, rows: [MenuNode] = [menuRow], extraAt: Int? = nil) -> MenuNode {
+    var children = rows
+    for (level,shape) in shapes.enumerated().reversed() {
+      children = [MenuNode(shape.role,shape.classes,children + (extraAt == level ? [MenuNode("AXGroup",[])] : []))]
+    }
+    return children[0]
+  }
+  func menus(_ portals: [MenuNode]) throws -> [MenuNode] {
+    try workspaceOverlayMenus(portals,matches:{ $0.role == $1.role && $0.classes.count == $1.classes.count && Set($0.classes) == Set($1.classes) },children:{$0.children},isWorkspaceRow:{$0.classes.contains("p-team_switcher_menu__item")})
+  }
+  let found = try menus([overlay()])
+  check(found.count == 1 && found[0].role == "AXMenu" && found[0].children[0] === menuRow, "the complete overlay chain yields its own menu")
+  check(try menus([]).isEmpty, "a page without a portal has no overlay menu")
+  check(try menus([overlay(),overlay()]).count == 2, "two complete overlays stay visible as an ambiguity")
+  check(try menus([overlay(rows:[MenuNode("AXMenuItem",["c-menu_item__button"])])]).isEmpty && menus([overlay(rows:[])]).isEmpty, "another menu in the same overlay is not the workspace selector")
+  for level in workspaceOverlayShapes.indices {
+    var foreignRole = workspaceOverlayShapes; foreignRole[level].role = "AXDialog"
+    var missing = workspaceOverlayShapes; missing[level].classes.removeLast()
+    var extra = workspaceOverlayShapes; extra[level].classes.append("unknown")
+    for shapes in [foreignRole,missing,extra] {
+      check(try menus([overlay(shapes)]).isEmpty, "every overlay level requires its exact role and classes")
+    }
+    if level < workspaceOverlayShapes.count - 1 {
+      check(try menus([overlay(extraAt:level)]).isEmpty, "an overlay level with a second child is refused")
+    }
+  }
+  check(workspaceControlMatches(.tabRail,graphHandles[0],graphHandles[7]), "the tab rail retains the same button")
+  check(!workspaceControlMatches(.tabRail,graphHandles[1],graphHandles[0]) && !workspaceControlMatches(.tabRail,nil,graphHandles[0]) && !workspaceControlMatches(.tabRail,graphHandles[0],nil), "a missing or replaced tab-rail button is refused")
+  check(workspaceControlMatches(.overlay,nil,graphHandles[0]) && workspaceControlMatches(.overlay,nil,nil), "the overlay hides its button while the menu is open")
+  func selector(_ layout: WorkspaceMenuLayout, _ control: AXUIElement?, _ menu: AXUIElement) -> WorkspaceSelector {
+    WorkspaceSelector(layout:layout,control:control,menu:menu,rows:workspaceRows,elements:[])
+  }
+  check(workspaceSelectorMatches(selector(.overlay,nil,graphHandles[7]),selector(.overlay,nil,graphHandles[0])), "the same overlay menu remains the owned selector")
+  check(!workspaceSelectorMatches(selector(.overlay,nil,graphHandles[1]),selector(.overlay,nil,graphHandles[0])), "a replaced overlay menu is refused")
+  check(!workspaceSelectorMatches(selector(.overlay,nil,graphHandles[0]),selector(.tabRail,graphHandles[1],graphHandles[0])), "a menu cannot change layout while it is open")
+  check(workspaceSelectorFocusMatches([graphHandles[1]],control:nil,menu:graphHandles[1],rows:[]) && !workspaceSelectorFocusMatches([graphHandles[0]],control:nil,menu:graphHandles[1],rows:[]), "without a visible button only the overlay menu or its rows can own Escape focus")
+}
 let workspaceBefore = WorkspaceView(url:"https://app.slack.com/client/EONE/CONE",name:"One",windowId:12)
 do {
   var searchVisible = true
@@ -5701,7 +5789,7 @@ print("Passed \(count) native Slack guard checks")
       const binary = path.join(directory, 'checks');
       await run(nativeCompileCommand(guards, inputs, binary), guards.recipe.compileTimeout);
       expect(await run([binary], 10000)).toBe(
-        `Passed ${6442 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
+        `Passed ${6517 + seamLists.length + 1 + NATIVE_COMMANDS} native Slack guard checks\n`
       );
     } finally {
       await rm(directory, { recursive: true, force: true });
